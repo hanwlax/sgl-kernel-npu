@@ -16,6 +16,11 @@
 #ifndef LIGHTNING_INDEXER_SERVICE_VECTOR_H
 #define LIGHTNING_INDEXER_SERVICE_VECTOR_H
 
+// The A/B build helper sets this to 0 only in a temporary baseline build.
+#ifndef LONGCAT2_INDEXER_DECODE_WARMUP
+#define LONGCAT2_INDEXER_DECODE_WARMUP 1
+#endif
+
 #include "kernel_operator.h"
 #include "kernel_operator_list_tensor_intf.h"
 #include "kernel_tiling/kernel_tiling.h"
@@ -454,8 +459,36 @@ __aicore__ inline void LIVector<LIT>::ProcessVec(const LICommon::RunInfo &info)
             LIServiceVec::SortAll(reduceOutBuff, tmpSortBuf,
                                   blockS2LenVecAlign);  //  cuS2LenVecAlign <= s2BaseSize_, fill -inf
             PipeBarrier<PIPE_V>();
-            LIServiceVec::MergeSort(globalTopkUb_[innerS1Idx * virTopK * 2], virTopK, reduceOutBuff, blockS2LenVecAlign,
-                                    tmpUb_);
+            bool decodeWarmup = false;
+#if LONGCAT2_INDEXER_DECODE_WARMUP && defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+            // Single-query TND decode only. Keep prefill, partial tiles, other
+            // dtypes/heads/K/block sizes, workspace and LD reduction unchanged.
+            decodeWarmup = LIT::pageAttention && LAYOUT_T == LI_LAYOUT::TND &&
+                           std::is_same<K_T, bfloat16_t>::value &&
+                           info.actS1Size == 1 && gSize_ == 32 && constInfo_.sparseCount == BASE_TOPK &&
+                           constInfo_.blockLen == 1 && constInfo_.qBlockLen == 1 && constInfo_.attenMaskFlag &&
+                           cuS2Len == s2BaseSize_ && s2BaseSize_ == 512 &&
+                           (info.s2Idx - blockS2StartIdx_) < BASE_TOPK / s2BaseSize_;
+#endif
+            int32_t previousCount = (info.s2Idx - blockS2StartIdx_) * s2BaseSize_;
+            if (decodeWarmup) {
+                // Do not replace real -inf scores with valid IDs: the original
+                // merge puts its (-inf, -1) sentinels ahead of equal src scores.
+                // A failed earlier warmup also leaves an -inf in this prefix.
+                SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
+                float tileMin = reduceOutBuff.GetValue((blockS2LenVecAlign - 1) * 2);
+                float previousMin = previousCount == 0 ? 0.0f :
+                    globalTopkUb_.GetValue(innerS1Idx * virTopK * 2 + (previousCount - 1) * 2);
+                SetWaitFlag<HardEvent::S_V>(HardEvent::S_V);
+                decodeWarmup = tileMin > -MAX_LOGITS && previousMin > -MAX_LOGITS;
+            }
+            if (decodeWarmup) {
+                LIServiceVec::MergeDecodeWarmup(globalTopkUb_[innerS1Idx * virTopK * 2], previousCount,
+                                               reduceOutBuff, blockS2LenVecAlign, tmpUb_);
+            } else {
+                LIServiceVec::MergeSort(globalTopkUb_[innerS1Idx * virTopK * 2], virTopK, reduceOutBuff,
+                                       blockS2LenVecAlign, tmpUb_);
+            }
 
             SetFlag<HardEvent::V_MTE2>(eventIdVToMte2A);  // 反向同步，下一轮循环开始位置会用到 tmpUb_
             PipeBarrier<PIPE_V>();

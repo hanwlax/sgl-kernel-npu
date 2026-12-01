@@ -308,6 +308,33 @@ __aicore__ inline void MergeSort(const LocalTensor<float> &mrgDst, int32_t mrgDs
     }
 }
 
+// Decode-only warmup: the untouched tail of mrgDst remains (-inf, -1).
+// Call only for complete 512-element tiles, before 2048 candidates accumulate.
+// Keep input length and retained output length separate: MergeSort's existing
+// mrgDstNum parameter serves both purposes and cannot express this operation.
+__aicore__ inline void MergeDecodeWarmup(const LocalTensor<float> &mrgDst, int32_t previousCount,
+                                        LocalTensor<float> &mrgSrc, int32_t tileCount,
+                                        LocalTensor<float> &tmpTensor)
+{
+    if (previousCount == 0) {
+        AscendC::DataCopy(mrgDst, mrgSrc, tileCount * VALUE_AND_INDEX_NUM);
+    } else {
+        AscendC::MrgSort4Info params;
+        params.elementLengths[0] = previousCount;
+        params.elementLengths[1] = tileCount;
+        params.ifExhaustedSuspension = false;
+        params.validBit = 0b0011;
+        params.repeatTimes = 1;
+        AscendC::MrgSortSrcList<float> srcList;
+        srcList.src1 = mrgDst;
+        srcList.src2 = mrgSrc;
+        AscendC::MrgSort<float>(tmpTensor, srcList, params);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::DataCopy(mrgDst, tmpTensor, (previousCount + tileCount) * VALUE_AND_INDEX_NUM);
+    }
+    AscendC::PipeBarrier<PIPE_V>();
+}
+
 /**
  * @brief 合并基础块函数
  * @param dst 归并后的输出, 大小为blockNum * basicBlockSize * 2 * sizeof(float)
