@@ -410,11 +410,11 @@ Supporting Software
 
 ## Legacy build: quick start
 
-To bundle the LongCat2 OE operators and MLP lightning indexer into the
-Ascend 950 legacy wheel for validation, run:
+To bundle LongCat2 OE, the MLP lightning indexer, and the native and exact LSA V2
+adapters on Ascend 950DT, run:
 
 ```bash
-SGL_KERNEL_NPU_ENABLE_LONGCAT2=1 bash build.sh -a kernels Ascend950
+SGL_KERNEL_NPU_ENABLE_LONGCAT2=1 bash build.sh -a kernels Ascend950DT_9582
 ```
 
 ### Compile and Run

@@ -116,6 +116,13 @@ def build_torch(
         ),
         "third_party": third_party,
     }
+    include_longcat_lsa = (
+        arch_version == "3510"
+        and "mlp_lightning_indexer" in native_build.cann_operators
+        and os.environ.get("SGL_KERNEL_NPU_ENABLE_LONGCAT2") == "1"
+    )
+    if include_longcat_lsa:
+        manifest["longcat_lsa_v2"] = True
     (package / "_build_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     run(
         [
@@ -144,6 +151,10 @@ def build_torch(
         raise RuntimeError("Missing Torch library: {}".format(library))
     (package / "lib").mkdir()
     shutil.copy2(library, package / "lib" / library.name)
+    if include_longcat_lsa:
+        from build_tools.longcat_lsa import build_longcat_lsa
+
+        build_longcat_lsa(source_root, directory / "longcat-lsa-v2", package, jobs=jobs or 2)
     print("TORCH_PACKAGE: " + str(package), flush=True)
     return package
 
@@ -169,6 +180,8 @@ def wheel_build_tag(manifest):
                 ).hexdigest()[:10],
             ]
         )
+    if manifest.get("longcat_lsa_v2"):
+        parts.append("lsav2")
     return "_".join(parts)
 
 

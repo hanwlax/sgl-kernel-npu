@@ -9,6 +9,7 @@ from configparser import ConfigParser
 from pathlib import Path
 
 import setuptools
+from build_tools.longcat_lsa import build_longcat_lsa
 from build_tools.target_provider import stage_target_providers
 from setuptools import find_namespace_packages
 from setuptools.command.build_ext import build_ext
@@ -17,6 +18,14 @@ from setuptools.dist import Distribution
 from torch_npu.utils.cpp_extension import NpuExtension
 
 BUILD_TARGET_ENV = "SGL_KERNEL_NPU_BUILD_TARGET"
+
+
+def builds_longcat_lsa():
+    return (
+        os.environ.get(BUILD_TARGET_ENV) == "Ascend950"
+        and bool(os.environ.get("SGL_KERNEL_NPU_CANN_VENDOR"))
+        and os.environ.get("SGL_KERNEL_NPU_ENABLE_LONGCAT2") == "1"
+    )
 
 
 class TargetBuildPy(build_py):
@@ -53,6 +62,14 @@ class TargetBuildPy(build_py):
                 dirs_exist_ok=True,
             )
 
+            if builds_longcat_lsa():
+                build_longcat_lsa(
+                    WORKING_DIR.parents[1],
+                    Path(self.build_lib).parent / "longcat-lsa-v2",
+                    Path(self.build_lib) / "sgl_kernel_npu",
+                    soc=os.environ.get("SGL_KERNEL_NPU_LONGCAT_SOC", "Ascend950DT_9582"),
+                )
+
 
 class BinaryDistribution(Distribution):
     """Distribution which always forces a binary package with platform name"""
@@ -80,6 +97,7 @@ setuptools.setup(
     name="sgl_kernel_npu",
     version=_version,
     description="python api for sgl_kernel_npu",
+    options={"bdist_wheel": {"build_number": "9longcat2lsav2"}} if builds_longcat_lsa() else {},
     packages=find_namespace_packages(
         exclude=(
             "tests*",

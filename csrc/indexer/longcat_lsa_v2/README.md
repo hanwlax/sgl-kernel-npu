@@ -11,10 +11,16 @@ cmake -S csrc/indexer/longcat_lsa_v2 -B build/longcat-lsa-v2 -DCMAKE_BUILD_TYPE=
 cmake --build build/longcat-lsa-v2 -j 2
 ```
 
-Set the SGLang model overrides `longcat_npu_lsa_v2_library` and
-`longcat_npu_lsa_v2_exact_library` to the absolute paths of
-`liblongcat_qli_v2_probe.so` and `liblongcat_lsa_v2_exact.so`, respectively.
-The measured setup used `longcat_npu_lsa_v2_exact_topk=1024` and enabled
+To build the installable 950DT wheel, run this from the repository root:
+
+```sh
+SGL_KERNEL_NPU_ENABLE_LONGCAT2=1 bash build.sh -a kernels Ascend950DT_9582
+```
+
+Install the resulting wheel from `output/`. Set both SGLang model overrides
+`longcat_npu_lsa_v2_library` and `longcat_npu_lsa_v2_exact_library` to JSON
+`true` to load the adapters from the package. Explicit paths are also supported
+for standalone builds. The measured setup used `longcat_npu_lsa_v2_exact_topk=1024` and enabled
 `longcat_npu_lsa_v2_exact_restore`, `longcat_npu_lsa_v2_device_metadata`,
 and `longcat_npu_lsa_v2_sort_scores`.
 

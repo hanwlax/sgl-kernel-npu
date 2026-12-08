@@ -124,6 +124,30 @@ def test_wheel_stages_only_target_provider(
     assert not (tmp_path / "target_providers").exists()
 
 
+@pytest.mark.parametrize(
+    ("target", "enabled", "expected"),
+    [("Ascend950", "1", True), ("Ascend950", "0", False), ("Ascend910", "1", False)],
+)
+def test_longcat_lsa_wheel_selection(wheel_setup, monkeypatch, tmp_path, target, enabled, expected):
+    vendor = tmp_path / "vendor"
+    vendor.mkdir()
+    staged = []
+    monkeypatch.setattr(build_py, "run", lambda self: None)
+    monkeypatch.setattr(wheel_setup, "build_longcat_lsa", lambda *args, **kw: staged.append((args, kw)))
+    monkeypatch.setenv(wheel_setup.BUILD_TARGET_ENV, target)
+    monkeypatch.setenv("SGL_KERNEL_NPU_ENABLE_LONGCAT2", enabled)
+    monkeypatch.setenv("SGL_KERNEL_NPU_LONGCAT_SOC", "Ascend950DT_9582")
+    monkeypatch.setenv("SGL_KERNEL_NPU_CANN_VENDOR", str(vendor))
+    command = wheel_setup.TargetBuildPy(Distribution())
+    command.build_lib = str(tmp_path / "package")
+    command.run()
+    assert bool(staged) == expected
+    if expected:
+        args, kw = staged[0]
+        assert args[2] == tmp_path / "package/sgl_kernel_npu"
+        assert kw["soc"] == "Ascend950DT_9582"
+
+
 def test_unknown_wheel_target_is_rejected(wheel_setup, monkeypatch, tmp_path):
     monkeypatch.setattr(build_py, "run", lambda self: None)
     monkeypatch.setenv(wheel_setup.BUILD_TARGET_ENV, "FutureAscend")

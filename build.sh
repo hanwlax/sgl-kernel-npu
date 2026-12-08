@@ -79,8 +79,8 @@ Options:
     -d             Enable debug logging.
     -h             Show this help.
 
-Set SGL_KERNEL_NPU_ENABLE_LONGCAT2=1 to bundle the LongCat2 CANN operators in an
-Ascend 950 kernels wheel for validation.
+Set SGL_KERNEL_NPU_ENABLE_LONGCAT2=1 to bundle the LongCat2 CANN operators and
+LSA V2 Torch adapters in an Ascend 950 kernels wheel.
 
 Examples:
     ./build.sh                                  # all modules, A3
@@ -587,6 +587,7 @@ function make_sgl_kernel_npu_package()
         rm -rf build dist
         cp -v "$PROJECT_ROOT/config.ini" sgl_kernel_npu/
         python3 setup.py clean --all
+        SGL_KERNEL_NPU_LONGCAT_SOC="$CMAKE_SOC_VERSION" \
         SGL_KERNEL_NPU_CANN_VENDOR="$SGL_KERNEL_NPU_CANN_VENDOR" \
             python3 setup.py bdist_wheel
         mv -v dist/sgl_kernel_npu*.whl "$OUTPUT_DIR/"

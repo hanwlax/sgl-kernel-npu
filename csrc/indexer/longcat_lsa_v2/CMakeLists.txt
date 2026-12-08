@@ -1,4 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
+# CANN enumerates every indexer subdirectory to discover ACLNN declarations.
+# These Torch adapters are built separately for the LongCat wheel.
+if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    return()
+endif()
 project(longcat_lsa_v2 LANGUAGES CXX)
 
 get_filename_component(SGL_KERNEL_CSRC "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
@@ -19,7 +24,7 @@ target_link_libraries(longcat_qli_v2_probe PRIVATE "${NNOPBASE_LIBRARY}" ${CMAKE
 set_target_properties(longcat_qli_v2_probe PROPERTIES
     CXX_EXTENSIONS OFF CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 
-set(SOC_VERSION Ascend950DT_9582)
+set(SOC_VERSION Ascend950DT_9582 CACHE STRING "Ascend 950 compiler target")
 set(RUN_MODE npu)
 set(vendor_indexer "${ASCEND_CANN_PACKAGE_PATH}/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/lightning_indexer_v2/op_kernel")
 include("${ASCEND_CANN_PACKAGE_PATH}/tools/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
@@ -37,3 +42,5 @@ foreach(adapter IN ITEMS longcat_qli_v2_probe longcat_lsa_v2_exact)
         "${torch_npu_root}/include" "${ASCEND_CANN_PACKAGE_PATH}/include" ${Python3_INCLUDE_DIRS})
     target_link_libraries(${adapter} PRIVATE ${TORCH_LIBRARIES} "${TORCH_NPU_LIBRARY}" "${ACL_LIBRARY}")
 endforeach()
+
+install(TARGETS longcat_qli_v2_probe longcat_lsa_v2_exact LIBRARY DESTINATION lib)
