@@ -7,7 +7,7 @@ namespace {
 using namespace AscendC;
 using namespace optiling;
 
-constexpr uint32_t kCores = 32;
+constexpr uint32_t kCores = LONGCAT_LSA_CUBE_CORES;
 constexpr uint32_t kQueriesPerGroup = 4;
 constexpr uint32_t kHistoryTile = 128;
 constexpr uint32_t kMaxGroups = 32;

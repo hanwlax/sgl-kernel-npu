@@ -27,7 +27,7 @@ std::tuple<at::Tensor, at::Tensor> forward(
     TORCH_CHECK(pages.dim() == 2 && pages.size(0) * width == query.size(0) &&
                 metadata.scalar_type() == at::kInt && metadata.is_contiguous(),
                 "invalid TND decode shape or metadata");
-    constexpr uint32_t cores = 32;
+    constexpr uint32_t cores = LONGCAT_LSA_CUBE_CORES;
     auto table_width = static_cast<uint32_t>(pages.size(1));
     auto batch = static_cast<uint32_t>(pages.size(0));
     auto max_keys = table_width * 128;

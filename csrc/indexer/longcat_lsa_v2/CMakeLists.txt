@@ -25,14 +25,21 @@ set_target_properties(longcat_qli_v2_probe PROPERTIES
     CXX_EXTENSIONS OFF CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 
 set(SOC_VERSION Ascend950DT_9582 CACHE STRING "Ascend 950 compiler target")
+# Keep device-side partitioning in sync with the host launch and workspace.
+set(longcat_cube_cores 32)
+if(SOC_VERSION STREQUAL "Ascend950DT_9572")
+    set(longcat_cube_cores 28)
+endif()
 set(RUN_MODE npu)
 set(vendor_indexer "${ASCEND_CANN_PACKAGE_PATH}/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/lightning_indexer_v2/op_kernel")
 include("${ASCEND_CANN_PACKAGE_PATH}/tools/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
 ascendc_library(longcat_exact_device STATIC exact_lsa_kernel.cpp restore_windows.cpp decode_metadata.cpp)
 ascendc_include_directories(longcat_exact_device PRIVATE "${vendor_indexer}")
-ascendc_compile_definitions(longcat_exact_device PRIVATE LC_LSA_REDUCE_PAIR=1)
+ascendc_compile_definitions(longcat_exact_device PRIVATE
+    LC_LSA_REDUCE_PAIR=1 LONGCAT_LSA_CUBE_CORES=${longcat_cube_cores})
 
 add_library(longcat_lsa_v2_exact SHARED torch_adapter.cpp)
+target_compile_definitions(longcat_lsa_v2_exact PRIVATE LONGCAT_LSA_CUBE_CORES=${longcat_cube_cores})
 target_link_libraries(longcat_lsa_v2_exact PRIVATE longcat_exact_device)
 
 foreach(adapter IN ITEMS longcat_qli_v2_probe longcat_lsa_v2_exact)

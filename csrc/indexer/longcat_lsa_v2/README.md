@@ -11,9 +11,16 @@ cmake -S csrc/indexer/longcat_lsa_v2 -B build/longcat-lsa-v2 -DCMAKE_BUILD_TYPE=
 cmake --build build/longcat-lsa-v2 -j 2
 ```
 
-To build the installable 950DT wheel, run this from the repository root:
+The default target is Ascend950DT_9582 (32 Cube cores). On Ascend950DT_9572,
+pass `-DSOC_VERSION=Ascend950DT_9572` when configuring CMake so the exact
+kernel and its metadata use 28 Cube cores. Rebuild the adapter when switching
+between these targets.
+
+For a wheel, select the command matching the target from the repository root.
 
 ```sh
+SGL_KERNEL_NPU_ENABLE_LONGCAT2=1 bash build.sh -a kernels Ascend950DT_9572
+# Or for the 32-core target
 SGL_KERNEL_NPU_ENABLE_LONGCAT2=1 bash build.sh -a kernels Ascend950DT_9582
 ```
 

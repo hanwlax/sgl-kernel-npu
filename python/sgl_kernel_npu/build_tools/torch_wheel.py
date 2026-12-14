@@ -154,7 +154,13 @@ def build_torch(
     if include_longcat_lsa:
         from build_tools.longcat_lsa import build_longcat_lsa
 
-        build_longcat_lsa(source_root, directory / "longcat-lsa-v2", package, jobs=jobs or 2)
+        build_longcat_lsa(
+            source_root,
+            directory / "longcat-lsa-v2",
+            package,
+            soc=os.environ.get("SGL_KERNEL_NPU_LONGCAT_SOC", "Ascend950DT_9582"),
+            jobs=jobs or 2,
+        )
     print("TORCH_PACKAGE: " + str(package), flush=True)
     return package
 
