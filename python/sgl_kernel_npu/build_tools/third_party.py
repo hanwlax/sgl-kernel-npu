@@ -14,12 +14,12 @@ import zipfile
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
-from build_tools.cann import PROJECT_ROOT, run
+from build_tools.cann import PROJECT_ROOT, architecture, run
 
 # Explicit allowlist: configuration cannot import arbitrary Python code.
 _ADAPTERS = {"ops_transformer", "cann_recipes_infer"}
 
-# Third-party builds use a single SoC target for each architecture.
+# Keep the historical default for each architecture when cross-compiling.
 _SOC_BY_ARCH = {"2201": "ascend910_93", "3510": "ascend950"}
 
 # SDK metadata and --cann-version select profiles by the exact X.Y.Z release.
@@ -57,24 +57,34 @@ def detect_cann_version():
     raise RuntimeError("Cannot read an exact CANN release from SDK version metadata")
 
 
-def resolve_soc_version(arch_version):
+def resolve_soc_version(arch_version, soc=None):
     """Return the third-party SoC target for the requested architecture."""
     try:
-        return _SOC_BY_ARCH[str(arch_version)]
+        default = _SOC_BY_ARCH[str(arch_version)]
     except KeyError:
         raise ValueError(
             f"Unsupported third-party architecture {arch_version!r}. "
             "Expected 2201 or 3510."
         ) from None
+    if soc is None:
+        return default
+    units = architecture(arch_version)["compute_units"]
+    if soc not in units:
+        raise ValueError(
+            f"Invalid third-party SoC {soc!r} for arch {arch_version}. "
+            f"Choose one of {units}."
+        )
+    return soc
 
 
 def resolve_plan(
-    version, arch, jobs=None, source_root=PROJECT_ROOT, *, third_party=None
+    version, arch, jobs=None, source_root=PROJECT_ROOT, *, third_party=None, soc=None
 ):
     match = re.fullmatch(_CANN_VERSION_PATTERN, version, re.IGNORECASE)
     if not match:
         raise ValueError("Expected a CANN version, e.g. 9.3.0 or 9.3.0-beta.2")
     version = match[1]
+    target = resolve_soc_version(arch, soc)
     arch_name = {"2201": "arch22", "3510": "arch35"}[str(arch)]
     root = Path(source_root) / "third_party"
     profile = root / "profiles" / ("cann-" + version)
@@ -134,6 +144,7 @@ def resolve_plan(
             continue
         builder = config.get("builder", config_path.stem)
         config["arch_version"] = str(arch)
+        config["soc"] = target
         config = get_adapter(builder).configure(config, jobs)
         plan.append(
             dict(config, builder=builder, cann_version=version, arch_version=str(arch))

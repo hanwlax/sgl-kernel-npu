@@ -36,6 +36,10 @@ def arguments(argv=None):
     parser.add_argument(
         "-j", "--jobs", type=int, default=16, help="parallel compilation jobs"
     )
+    parser.add_argument(
+        "--third-party-soc",
+        help="CANN compute unit for bundled operators (e.g. ascend910b for A2)",
+    )
     third_party = parser.add_mutually_exclusive_group()
     third_party.add_argument(
         "--third-party",
@@ -67,6 +71,10 @@ def arguments(argv=None):
         parser.error("--arch-version is required")
     if args.jobs < 1:
         parser.error("--jobs must be positive")
+    if args.third_party_soc is not None and (
+        args.without_third_party or args.artifact != "wheel"
+    ):
+        parser.error("--third-party-soc requires a wheel with third-party builds")
     if args.third_party is not None:
         if args.artifact != "wheel":
             parser.error("--third-party requires --artifact wheel")
@@ -106,6 +114,7 @@ def main(argv=None):
             args.arch_version,
             args.jobs,
             third_party=args.third_party,
+            soc=args.third_party_soc,
         )
     if args.plan:
         import json

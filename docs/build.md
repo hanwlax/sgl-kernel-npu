@@ -112,6 +112,30 @@ python3 setup.py --arch-version 3510 --third-party ops_transformer \
   --plan --cann-version 9.2.0
 ```
 
+For **Atlas A2 / 910B**, select the third-party target explicitly. Native 2201 kernels cover both compute units, but each bundled vendor is compiled for one SoC. The default 2201 vendor target remains A3. For DeepSeek V4.1 Flash 1214, use a fresh build checkout with the pinned submodules and the full CANN 9.2.0 profiles (including experimental compressor and DSV4 bindings).
+
+```bash
+python3 tests/python/sgl_kernel_npu/test_third_party_soc.py
+python3 setup.py --arch-version 2201 --third-party-soc ascend910b --plan --cann-version 9.2.0
+# On the build host with the matching SDK, torch and torch_npu already active
+git submodule update --init --recursive
+python3 setup.py --arch-version 2201 --third-party-soc ascend910b -j 8
+python3 - <<'PY'
+import json, pathlib, zipfile
+wheel, = pathlib.Path("output").glob("sgl_kernel_npu-*.whl")
+with zipfile.ZipFile(wheel) as z:
+    manifest = json.loads(z.read("sgl_kernel_npu/_build_manifest.json"))
+    assert "ascend910b" in manifest["compute_units"]
+    vendors = {v["name"]: v for v in manifest["third_party"]}
+    for name in ("sgl_ops_transformer", "sgl_ops_transformer_experimental", "sgl_ops_transformer_dsv4"):
+        assert vendors[name]["soc"] == "ascend910b"
+        assert any("/kernel/ascend910b/" in f and f.endswith(".o") for f in vendors[name]["files"])
+    print(wheel, sorted(vendors))
+PY
+```
+
+Use the separate `bash build.sh -a deepep 910B` target for the A2 DeepEP wheel in a prepared CANN 9.2.0 build environment with wheel already available. Keep both output wheels. The planner needs no SDK and cannot establish ABI compatibility. On an idle, healthy A2 with the matching wheels available, select a device with `ASCEND_RT_VISIBLE_DEVICES` and run the operator tests in `tests/python/operators/attention/test_{compressor_v2,sparse_flash_mla,sparse_flash_mla_metadata}.py` and `tests/python/operators/indexer/test_lightning_indexer_v2.py` with pytest. Check skips and test small shapes first. Validate distributed dispatch and model accuracy separately.
+
 To build one native operator and bundle that profile, run the following in the initialized CANN 9.2.0 environment. Profiles may resolve to multiple builds or supply bindings that use another profile's vendor resources. When selecting a subset, include all profiles required by the APIs you plan to call.
 
 ```bash
@@ -130,6 +154,7 @@ By default a release without matching profiles skips external builds. A profile 
 | `--artifact wheel` or `run` | `wheel` | Choose the Python package or native installer. |
 | `-j N`, `--jobs N` | `16` | Limit parallel compilation to a positive job count. |
 | `--third-party NAME[,NAME...]` | All matching profiles | Select distinct profile names for a wheel. Independent of `--ops`. |
+| `--third-party-soc UNIT` | `ascend910_93` (2201), `ascend950` (3510) | Choose a compute unit listed for this architecture in `csrc/cmake/architectures.json`. Only affects third-party wheel payloads. |
 | `--without-third-party` | Off | Skip external libraries. Mutually exclusive with `--third-party`. |
 | `--plan` | Off | Print the third-party plan as JSON and exit before cloning or compiling. Native selection is resolved by CMake during an actual build. |
 | `--cann-version X.Y.Z` | Installed toolkit version | Override profile lookup for `--plan` only. |

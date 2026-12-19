@@ -9,7 +9,7 @@ import zipfile
 from pathlib import Path
 
 from build_tools.cann import run
-from build_tools.third_party import extract_python, read_json, resolve_soc_version
+from build_tools.third_party import extract_python, read_json
 
 from third_party.opapi import isolate_staged_opapis
 
@@ -17,7 +17,6 @@ from third_party.opapi import isolate_staged_opapis
 def configure(config, jobs):
     """Resolve ops-transformer's names and command placeholders."""
     config = dict(config)
-    config["soc"] = resolve_soc_version(config["arch_version"])
     config["vendor_name"] = "vendor_" + config["name"]
     config["python_package"] = config["name"]
     config["python_bindings"] = config.get("python_bindings", True)
