@@ -3903,6 +3903,32 @@ private:
                         inputSequenceMajor_);
     }
 
+    __aicore__ inline void RestoreRawAqkDiagonal(LocalTensor<float> aqkLocal, LocalTensor<float> scratch,
+                                                uint64_t b, uint64_t hv, uint64_t start,
+                                                uint64_t tileRow, uint64_t rows)
+    {
+        // exp(g_i-g_i) is exactly one. Quantizing reciprocal gate factors
+        // separately must not introduce gate-dependent error on this diagonal.
+        LocalTensor<float> qLocal = scratch;
+        LocalTensor<float> kLocal = scratch[K_];
+        LocalTensor<float> reduceLocal = scratch[2 * K_];
+        LocalTensor<float> sumLocal = scratch[3 * K_];
+        const uint64_t head = hv / (HV_ / H_);
+        for (uint64_t row = 0; row < rows; ++row) {
+            const uint64_t token = start + tileRow + row;
+            LoadAsFloatRow(q_, QOffset(b, head, token, 0), qLocal, K_);
+            LoadAsFloatRow(k_, QOffset(b, head, token, 0), kLocal, K_);
+            Mul(qLocal, qLocal, kLocal, static_cast<uint32_t>(K_));
+            PipeBarrier<PIPE_V>();
+            ReduceSum(sumLocal, qLocal, reduceLocal, static_cast<int32_t>(K_));
+            SetFlag<HardEvent::V_S>(EXP2_EVENT_ID);
+            WaitFlag<HardEvent::V_S>(EXP2_EVENT_ID);
+            aqkLocal.SetValue(row * BT_ + tileRow + row, sumLocal.GetValue(0));
+            SetFlag<HardEvent::S_V>(EXP2_EVENT_ID);
+            WaitFlag<HardEvent::S_V>(EXP2_EVENT_ID);
+        }
+    }
+
     __aicore__ inline void FinalizePrepareIntermediates(uint64_t b, uint64_t hv, uint64_t chunkIdx, uint64_t start,
                                                         uint64_t curT, uint64_t subBlockIdx, uint64_t subBlockNum)
     {
@@ -3929,7 +3955,10 @@ private:
             LocalTensor<float> arena = vecBuf_.Get<float>();
             LocalTensor<float> aqkLocal = arena;
             LocalTensor<float> akkLocal = arena[matrixElems];
-            const uint64_t typedOffset = (2 * matrixElems + qgElems) * sizeof(float) / sizeof(T);
+            // The raw diagonal needs four FP32 K-wide scratch rows even for
+            // a one-token tail. Keep typed QG/Aqk/Akk beyond that live region.
+            const uint64_t scratchElems = qgElems > 4 * K_ ? qgElems : 4 * K_;
+            const uint64_t typedOffset = (2 * matrixElems + scratchElems) * sizeof(float) / sizeof(T);
             LocalTensor<T> typedBase = vecBuf_.Get<T>()[typedOffset];
             LocalTensor<T> aqkTyped = typedBase;
             LocalTensor<T> akkTyped = typedBase[matrixElems];
@@ -3955,10 +3984,12 @@ private:
 
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
             if constexpr (!(SAFE_GATE && COMPILE_BT == 64 && COMPILE_K == 128 && COMPILE_V == 128)) {
+                RestoreRawAqkDiagonal(aqkLocal, arena[2 * matrixElems], b, hv, start, tileRow, rows);
                 Muls(aqkLocal, aqkLocal, scale_, static_cast<uint32_t>(matrixElems));
                 PipeBarrier<PIPE_V>();
             }
 #else
+            RestoreRawAqkDiagonal(aqkLocal, arena[2 * matrixElems], b, hv, start, tileRow, rows);
             Muls(aqkLocal, aqkLocal, scale_, static_cast<uint32_t>(matrixElems));
             PipeBarrier<PIPE_V>();
 #endif
