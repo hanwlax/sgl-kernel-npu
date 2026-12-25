@@ -2,9 +2,15 @@
 
 适用目标为 Ascend 上使用单 KV 头、K=V 的 MoBA 和 K=64、V=128 的 KDA 混合模型。文中 Lexus 名称沿用脱敏规格，接入时应映射到目标仓库的真实配置和模型类。
 
-## 1. 安装与代码边界
+## 1. 接入分工与代码边界
 
-在内核仓库根目录按[构建指南](../../docs/build_zh.md)生成匹配架构的 wheel。Ascend 950 使用 `python3 setup.py --arch-version 3510`。保留第三方依赖，GBSA 在 CANN 9.2.0 使用随包实现，在 9.3.0 使用系统 `cann_ops_transformer`。按需构建时将 `moba_topk`、`chunk_kda_fwd` 加入已有的 `--ops` 列表。新选择器直接调用 CANN TopK，需要重新编译 C++ 绑定。只更新 Python 文件会缺少该入口。在运行 SGLang 的同一环境安装新 wheel，重启 worker，检查以下导入和注册。
+**给接入 Agent**　使用 `dev-1222` 的源码和第 2～5 节完成 SGLang 侧改动。接入环境无法连接验证服务器，无需 SSH、安装 NPU wheel 或启动模型。先定位目标分支中的同名类和函数，按模型类型和设备限制启用范围，保留其它模型的原路径。完成后按第 6 节交接给人工验证人员。
+
+**给人工验证人员**　按第 7 节在目标容器内构建、安装、运行测试并验收模型。此前验证过的 `dbd0041f` 是合并前的基线。合并提交 `ac5a7ce6` 引入了远端的 KDA 对角线与门控精度修复，并固定了 MoBA 的 GBSA 后端。验收这个版本需要重新构建 wheel。仅看包版本号或文件名无法区分内核源码改动。
+
+### 调用入口
+
+在 SGLang 的 NPU 路径内导入这些接口。没有 NPU 的环境可以直接查看[路由](../../docs/api/zh/operators/attention/moba.md)、[KDA](../../docs/api/zh/operators/attention/kda/kda_extend.md) 和 [MXFP8](../../docs/api/zh/operators/quant/dequant_mxfp8_weight.md) 的参数契约。避免在跨设备共用模块顶层加载 NPU 扩展。
 
 ```python
 from sgl_kernel_npu.operators.attention import moba
@@ -12,13 +18,11 @@ from sgl_kernel_npu.operators.attention.kda import (
     chunk_kda_fwd, fused_kda_gate, kda_extend, kda_target_verify,
 )
 from sgl_kernel_npu.operators.quant import dequant_mxfp8_weight
-import torch
-
-assert hasattr(torch.ops.npu, "moba_topk")
-assert hasattr(torch.ops.npu, "chunk_kda_fwd")
 ```
 
 本批新增算子无 torch_native 后端或回退。路由、布局、KV 写入、状态搬运和 MXFP8 解量化使用 Triton，KDA prefill 使用 AscendC，TopK 和 GBSA 使用 CANN。模型侧传入 NPU 张量。保持最后一维连续，提前在 CPU 生成 eager 请求边界并复用。eager 刷新会同步校验物理块尾，图内使用 graph_safe 入口。
+
+`moba_block_sparse_attention` 显式选择 Triton 排序和 CANN GBSA，`kda_extend` 显式选择 AscendC prefill。通用接口 `generic_block_sparse_attention` 和 `chunk_kda_fwd` 在 `impl="auto"` 下分别读取 `SGL_KERNEL_NPU_GBSA_PRECISION` 和 `SGL_KERNEL_NPU_KDA_PRECISION`。直接使用后者接入时传 `impl="ascendc"`。生产路径不要设置通用 GBSA 的 FP32 对照模式。
 
 本目录随源码提供，**不在 wheel 内**。把下列模块放入 SGLang 的 NPU 后端子包并按所在位置调整导入，或直接将相应函数并入目标文件。内核包无需导入 SGLang。
 
@@ -28,6 +32,8 @@ assert hasattr(torch.ops.npu, "chunk_kda_fwd")
 | [policy.py](policy.py) | 图变体工厂、模型图准入钩子、KV 资格和容量计算。先在 `configs/model_config.py` 提供模型判别函数 `is_lexus25_flash` |
 | [pool.py](pool.py) | NPU 池工厂。两个子类依赖 SGLang 的 `NPUMHATokenToKVPool`、`unwrap_write_loc` 和 CP 层分片工具 |
 | [test_adapters.py](test_adapters.py) 及 [check_hccl.py](check_hccl.py) | 单卡接口测试和双卡通信检查。原目录可直接运行 |
+
+建议先接通单卡 eager 和 KDA，再接入 decode 图、TP/EP，最后做 PD 与 CP。迁移示例时同步调整测试导入。`test_adapters.py` 默认加载本目录的适配模块，其中资格判断使用模拟配置。验收实际模型还需跑 SGLang 侧的调用链。
 
 ## 2. 模型配置与选路
 
@@ -120,27 +126,121 @@ return kda_extend(
 - PD 两端检查 `getattr(pool, "full_kv_pool", pool).shared_kv`（普通池用 `getattr(..., "shared_kv", False)`），约定共享 layout 名 `lexus25_shared_kv`。在 CommonKVManager 校验 layout、层号和每项长度，布局不同立即拒绝。Ascend/Mooncake 的 shared 或 layer split 路径按层 ID 做 flat 传输，只传已声明项，scratch 和 route cache 不传。禁止未经路由同步的行搬移、前缀复制和多模态文档复用，配置期拦截，池内另有行搬移保护。
 - SGLang 需要自行注册模型、文本配置、processor、parser 和 PP residual bank，透传独立 head_v_dim。权重加载分别映射 gate/up、Q/K/V conv、专家 w1/w2/w3，NPU 保留 weight_packed，未消费的量化后缀要报错。专家分组由配置读取。MXFP8 识别 `mxfp8` 和 `mxfp8-quantized`，支持 group/32 或 token 输入策略。NPU 的 compressed-tensors scheme 使用 force_dequant，将原始 uint8 scale 传给 `dequant_mxfp8_weight`，再交给 NPU 线性层消费 BF16 权重。确认新权重已注册后再释放旧副本。
 
-## 6. 验收
+## 6. 接入 Agent 的离线检查与交接
+
+在 SGLang 仓库根目录检查本次改动。下例会检查相对 HEAD 已改动的受跟踪文件和新增的未忽略 Python 文件，不会导入 torch 或访问设备。
 
 ```bash
+git diff --check HEAD
+python3 - <<'PY'
+from pathlib import Path
+import subprocess
+
+def files(*args):
+    data = subprocess.check_output(["git", *args, "-z"])
+    return {Path(name.decode()) for name in data.split(b"\0") if name}
+
+paths = files("diff", "--name-only", "--diff-filter=ACMR", "HEAD")
+paths |= files("ls-files", "--others", "--exclude-standard")
+for path in sorted(paths):
+    if path.suffix == ".py" and path.is_file():
+        compile(path.read_bytes(), str(path), "exec")
+        print("OK", path)
+PY
+```
+
+交付时附上以下信息，未上机的项目标为「待人工验证」。
+
+- 两个仓库的分支和提交号、改动文件、模型注册名及配置字段映射。记录离线检查结果和未覆盖的分支。
+- 给出目标 SGLang 分支可直接执行的启动命令和请求脚本，用变量表示模型路径和端口。注明 TP、EP、CP、页大小、上下文上限、模式、采样参数和期望走到的后端。
+- 列出可观察的日志位置，覆盖图捕获与回放、dense/sparse 选路、KV 池类型、PD 重建及异常回退。不要在图捕获中读回设备张量打印日志。
+
+## 7. 人工上机验证
+
+### 构建与核对安装
+
+使用交接的两个提交，在运行 SGLang 的容器中加载匹配的 CANN 开发环境。以下为 Ascend 950 的命令，在内核仓库根目录执行。先保存需要保留的旧 wheel，构建脚本会清理输出目录里的同名包。保留第三方依赖，CANN 9.2.0 通过 wheel 提供 GBSA，9.3.0 使用系统 `cann_ops_transformer`。详见[构建指南](../../docs/build_zh.md)。
+
+```bash
+set -e
+git rev-parse HEAD
+python3 setup.py --make-clean --arch-version 3510 --ops all --artifact wheel --overlap-native -j 48
+sha256sum output/sgl_kernel_npu-*.whl
+python3 -m pip install --no-index --force-reinstall --no-deps output/sgl_kernel_npu-*.whl
+```
+
+重启使用旧动态库的 worker。在新进程中检查实际加载位置。不要把内核仓库的 Python 源码目录加入 `PYTHONPATH`。
+
+```bash
+python3 - <<'PY'
+import json
+from pathlib import Path
+from importlib.metadata import distribution
+from zipfile import ZipFile
+import sgl_kernel_npu
+import torch
+from sgl_kernel_npu.operators.attention import moba
+from sgl_kernel_npu.operators.attention.kda import kda_extend, store_kda_state_
+from sgl_kernel_npu.operators.quant import dequant_mxfp8_weight
+
+root = Path(sgl_kernel_npu.__file__).resolve().parent
+assert root == Path(distribution("sgl-kernel-npu").locate_file("sgl_kernel_npu")).resolve()
+wheel, = Path("output").glob("sgl_kernel_npu-*.whl")
+with ZipFile(wheel) as archive:
+    for name in ("_build_manifest.json", "lib/libsgl_kernel_npu.so", "operators/attention/moba.py"):
+        assert (root / name).read_bytes() == archive.read("sgl_kernel_npu/" + name), name
+manifest = json.loads((root / "_build_manifest.json").read_text())
+assert manifest["arch_version"] == "3510" and manifest["selection_kind"] == "all"
+assert {"moba_topk", "chunk_kda_fwd"} <= set(manifest["operators"])
+assert hasattr(torch.ops.npu, "moba_topk") and hasattr(torch.ops.npu, "chunk_kda_fwd")
+print(root, manifest["cann_version"], len(manifest["operators"]))
+print([item["name"] for item in manifest["third_party"]])
+PY
+```
+
+### 单卡、双卡及模型验收
+
+先确认 SGLang 可从目标工作区导入，单卡和双卡命令分别选择空闲设备。下列命令从内核仓库根目录运行。精度对照只用于测试。单独执行精度回归时由测试夹具关闭 HF32。
+
+```bash
+python3 -c 'import sglang; print(sglang.__file__)'
+export SGL_KERNEL_NPU_KDA_PRECISION=fast
+export SGL_KERNEL_NPU_GBSA_PRECISION=fast
 python3 -m pytest -q tests/python/operators/attention/test_moba.py \
   tests/python/operators/attention/kda/test_asymmetric_kda.py \
   tests/python/operators/quant/test_dequant_mxfp8_weight.py \
   contrib/sglang_moba/test_adapters.py
+python3 -m pytest -q -o addopts= --enable-perf=false \
+  tests/python/operators/attention/kda/test_chunk_kda_fwd.py \
+  tests/python/operators/attention/test_qsa_sort_count_groups.py
+python3 -m pytest -q tests/python/operators/attention/test_kda_gbsa_precision.py
+python3 contrib/sglang_moba/bench_select.py
 # 在两个可用设备上执行
 torchrun --standalone --nproc-per-node=2 contrib/sglang_moba/check_hccl.py
 ```
 
-接入目标模型后先比对短上下文 dense 与 forced sparse，再验证 2048→2049 跨窗、图回放混合 padding、DP 一致回退、PD 换页及布局不一致报错。长上下文将所选块与参考选块比较，稀疏窗口外无需与全量 dense 完全一致。最后以同一 checkpoint 和采样参数验证生成质量。参考计算仅用于测试。可运行 `python3 contrib/sglang_moba/bench_select.py` 验证图回放耗时与所选分数。
+使用接入 Agent 交付的启动命令和请求脚本，固定 checkpoint、输入 token 和采样参数。每次改变环境变量后重启服务。
 
-### 单算子实测
+| 场景 | 预期结果 |
+| --- | --- |
+| 短上下文分别强制 dense、sparse | 两条路径的输出在模型精度容差内一致，记录误差和首个分歧位置 |
+| auto，服务上限大于 2048，连续解码跨过 2048→2049 | 从 dense 切到 sparse，已完成的历史块可被选中，当前块始终在首列 |
+| 长上下文和混合 padding | 对照所选逻辑块和有效行输出，图回放与 eager 一致，dummy 行不覆盖真实槽位 |
+| KDA 多请求 prefill 后 decode | V-first 状态保留原始 K=64，负槽不写回，合法槽 0 可正常更新 |
+| DP、TP、EP 和 PD | 各 rank 对图准入达成一致，分片汇聚正确，PD 换页后按新物理槽重建，布局不一致时拒绝传输 |
+
+回传两端提交号、wheel SHA256、实际模块路径、启动参数、用例通过数及跳过原因。失败时附上最小输入形状、执行模式、日志和首个异常堆栈。没有模型或多机环境的场景单独标记为未验证。
+
+### 合并前实测基线
+
+`dbd0041f` 的完整 wheel 在原验证环境中通过 43 项新增测试、38 项常规回归、9 项附加检查及双卡 HCCL。该结果未覆盖合并后的精度回归和真实模型端到端推理。环境中 `cannbot-dsl` 为 0.8.5，CANN 9.2.0 的依赖配置要求 0.8.0。若启用相关 DSL 后端，需另行核实兼容性。
 
 Ascend 950 DT，CANN 9.2.0，torch_npu 2.13.0，Triton Ascend 3.6.0.post3。下表只统计 `select_moba_blocks_graph_safe`，8 行、D=256、topk=512、FP32 pooled query、BF16 route cache，各行均使用连续物理块号。预热后用 NPU Event 计量 30 次图回放的平均耗时。实际服务的随机页映射、批量和 TP 通信会影响耗时。
 
 | 每行候选块 | Triton 打分与 CANN TopK |
 | --- | --- |
-| 8192 | 71.3 μs |
-| 62500 | 437.0 μs |
-| 65537 | 481.5 μs |
+| 8192 | 70.93 μs |
+| 62500 | 436.54 μs |
+| 65537 | 480.88 μs |
 
 64 头、9 token、K=64、V=128 的 AscendC 实测中，省略初始状态时曾出现最终状态缺失。Python 入口为非对称分支显式构造 FP32 零状态。此修复不覆盖直接调用 `torch.ops.npu.chunk_kda_fwd` 的场景，接入应使用上文的公共入口。
