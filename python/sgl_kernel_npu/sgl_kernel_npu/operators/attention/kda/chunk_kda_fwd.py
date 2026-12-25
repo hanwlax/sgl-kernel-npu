@@ -2,8 +2,6 @@ from typing import Optional
 
 import torch
 
-from ...utils.generation import Generation
-from ...utils.precision import fp32_requested
 from ...utils.registry import get_impl_by_name, register_impl, register_operator
 from .kda_head_padding import (
     kda_k_padding_target,
@@ -15,33 +13,7 @@ from .kda_head_padding import (
 _torch_native_fn = None
 
 
-def store_kda_state_(pool, source_indices, final_state):
-    """Write [N,H,V,K] states to distinct active slots, skipping negative IDs.
-
-    Use the device-masked scatter for a single layer and a single step.
-    It preserves slot zero when padding and a real slot zero share a batch.
-    """
-    from ...mamba.speculative_state_scatter import speculative_state_scatter
-
-    if (
-        pool.ndim != 4
-        or final_state.ndim != 4
-        or source_indices.ndim != 1
-        or source_indices.numel() != final_state.size(0)
-        or source_indices.dtype not in (torch.int32, torch.int64)
-    ):
-        raise ValueError("expected [slots,H,V,K], integer [N] and [N,H,V,K]")
-    rows = torch.arange(final_state.size(0), dtype=torch.int32, device=pool.device)
-    speculative_state_scatter(
-        pool.unsqueeze(0),
-        final_state.to(pool.dtype).unsqueeze(0).unsqueeze(2),
-        source_indices,
-        rows,
-        torch.zeros_like(rows),
-    )
-    return pool
-
-
+@register_impl("attention.kda.chunk_kda_fwd", "auto")
 @register_impl("attention.kda.chunk_kda_fwd", "ascendc")
 def _ascendc_impl(
     q: torch.Tensor,
@@ -213,25 +185,6 @@ def _torch_native_impl(
     )
 
 
-@register_impl(
-    "attention.kda.chunk_kda_fwd", "fp32", supported_generations={Generation.ARCH35}
-)
-def _fp32_impl(*args, **kwargs):
-    from ....implementation.triton.attention.kda.recurrent_fp32 import (
-        chunk_kda_fwd_fp32,
-    )
-
-    return chunk_kda_fwd_fp32(*args, **kwargs)
-
-
-@register_impl("attention.kda.chunk_kda_fwd", "auto")
-def _auto_impl(*args, **kwargs):
-    implementation = "fp32" if fp32_requested("KDA") else "ascendc"
-    return get_impl_by_name("attention.kda.chunk_kda_fwd", implementation)(
-        *args, **kwargs
-    )
-
-
 @register_operator("attention.kda.chunk_kda_fwd")
 def chunk_kda_fwd(
     q: torch.Tensor,
@@ -297,11 +250,7 @@ def chunk_kda_fwd(
         total_chunks: optional precomputed total chunk count across packed
             sequences. When supplied with ``cu_seqlens``, skips the host D2H
             sync used to derive and validate ``total_chunks``.
-        impl: "auto" (AscendC), "ascendc", "torch_native", or arch35 "fp32".
-            SGL_KERNEL_NPU_KDA_PRECISION=fp32 routes auto to the graph-compatible precision
-            backend. It retains all eleven outputs and requires HF32 matmul to be disabled.
-            For packed graph capture with output_h and multiple sequences,
-            specify a fixed total_chunks or pass fixed-size chunk_indices. The default remains fast.
+        impl: "auto" (AscendC), "ascendc", or "torch_native".
 
     Returns:
         A tuple of length 11:

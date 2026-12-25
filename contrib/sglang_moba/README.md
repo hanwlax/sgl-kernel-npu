@@ -6,7 +6,7 @@
 
 **给接入 Agent**　使用 `dev-1222` 的源码和第 2～5 节完成 SGLang 侧改动。接入环境无法连接验证服务器，无需 SSH、安装 NPU wheel 或启动模型。先定位目标分支中的同名类和函数，按模型类型和设备限制启用范围，保留其它模型的原路径。完成后按第 6 节交接给人工验证人员。
 
-**给人工验证人员**　按第 7 节在目标容器内构建、安装、运行测试并验收模型。此前验证过的 `dbd0041f` 是合并前的基线。合并提交 `ac5a7ce6` 引入了远端的 KDA 对角线与门控精度修复，并固定了 MoBA 的 GBSA 后端。验收这个版本需要重新构建 wheel。仅看包版本号或文件名无法区分内核源码改动。
+**给人工验证人员**　按第 7 节在目标容器内核对 wheel、运行测试并验收模型。当前算子源码和测试与已上机验证的 `dbd0041f` 一致。原验证环境可以复用已安装的 wheel。其他环境或源码有变更时，按交接的提交重新构建。仅看包版本号或文件名无法区分内核源码改动。
 
 ### 调用入口
 
@@ -22,7 +22,7 @@ from sgl_kernel_npu.operators.quant import dequant_mxfp8_weight
 
 本批新增算子无 torch_native 后端或回退。路由、布局、KV 写入、状态搬运和 MXFP8 解量化使用 Triton，KDA prefill 使用 AscendC，TopK 和 GBSA 使用 CANN。模型侧传入 NPU 张量。保持最后一维连续，提前在 CPU 生成 eager 请求边界并复用。eager 刷新会同步校验物理块尾，图内使用 graph_safe 入口。
 
-`moba_block_sparse_attention` 显式选择 Triton 排序和 CANN GBSA，`kda_extend` 显式选择 AscendC prefill。通用接口 `generic_block_sparse_attention` 和 `chunk_kda_fwd` 在 `impl="auto"` 下分别读取 `SGL_KERNEL_NPU_GBSA_PRECISION` 和 `SGL_KERNEL_NPU_KDA_PRECISION`。直接使用后者接入时传 `impl="ascendc"`。生产路径不要设置通用 GBSA 的 FP32 对照模式。
+`moba_block_sparse_attention` 使用 Triton 排序和 CANN GBSA，`kda_extend` 使用 AscendC prefill。通用接口 `generic_block_sparse_attention` 和 `chunk_kda_fwd` 在 `impl="auto"` 下分别选择 `cann_ops_transformer` 和 `ascendc`，无需配置精度环境变量。
 
 本目录随源码提供，**不在 wheel 内**。把下列模块放入 SGLang 的 NPU 后端子包并按所在位置调整导入，或直接将相应函数并入目标文件。内核包无需导入 SGLang。
 
@@ -159,7 +159,9 @@ PY
 
 ### 构建与核对安装
 
-使用交接的两个提交，在运行 SGLang 的容器中加载匹配的 CANN 开发环境。以下为 Ascend 950 的命令，在内核仓库根目录执行。先保存需要保留的旧 wheel，构建脚本会清理输出目录里的同名包。保留第三方依赖，CANN 9.2.0 通过 wheel 提供 GBSA，9.3.0 使用系统 `cann_ops_transformer`。详见[构建指南](../../docs/build_zh.md)。
+使用交接的两个提交，在运行 SGLang 的容器中加载匹配的 CANN 开发环境。以下命令在内核仓库根目录执行。若复用原验证环境，先核对 `output/` 中的 wheel，其 SHA256 为 `6b2629a01f658dcb2169fa696b7dd92ef0b245b338eeca0af12d51f08ba19f30`。匹配时可跳过构建和安装，直接执行下方的 Python 校验。
+
+需要重新构建时，先保存旧 wheel，构建脚本会清理输出目录里的同名包。以下命令适用于 Ascend 950。保留第三方依赖，CANN 9.2.0 通过 wheel 提供 GBSA，9.3.0 使用系统 `cann_ops_transformer`。详见[构建指南](../../docs/build_zh.md)。
 
 ```bash
 set -e
@@ -180,7 +182,7 @@ from zipfile import ZipFile
 import sgl_kernel_npu
 import torch
 from sgl_kernel_npu.operators.attention import moba
-from sgl_kernel_npu.operators.attention.kda import kda_extend, store_kda_state_
+from sgl_kernel_npu.operators.attention.kda import chunk_kda_fwd, kda_extend
 from sgl_kernel_npu.operators.quant import dequant_mxfp8_weight
 
 root = Path(sgl_kernel_npu.__file__).resolve().parent
@@ -200,12 +202,10 @@ PY
 
 ### 单卡、双卡及模型验收
 
-先确认 SGLang 可从目标工作区导入，单卡和双卡命令分别选择空闲设备。下列命令从内核仓库根目录运行。精度对照只用于测试。单独执行精度回归时由测试夹具关闭 HF32。
+先确认 SGLang 可从目标工作区导入，单卡和双卡命令分别选择空闲设备。下列命令从内核仓库根目录运行。精度对照只用于测试。
 
 ```bash
 python3 -c 'import sglang; print(sglang.__file__)'
-export SGL_KERNEL_NPU_KDA_PRECISION=fast
-export SGL_KERNEL_NPU_GBSA_PRECISION=fast
 python3 -m pytest -q tests/python/operators/attention/test_moba.py \
   tests/python/operators/attention/kda/test_asymmetric_kda.py \
   tests/python/operators/quant/test_dequant_mxfp8_weight.py \
@@ -213,7 +213,6 @@ python3 -m pytest -q tests/python/operators/attention/test_moba.py \
 python3 -m pytest -q -o addopts= --enable-perf=false \
   tests/python/operators/attention/kda/test_chunk_kda_fwd.py \
   tests/python/operators/attention/test_qsa_sort_count_groups.py
-python3 -m pytest -q tests/python/operators/attention/test_kda_gbsa_precision.py
 python3 contrib/sglang_moba/bench_select.py
 # 在两个可用设备上执行
 torchrun --standalone --nproc-per-node=2 contrib/sglang_moba/check_hccl.py
@@ -231,9 +230,9 @@ torchrun --standalone --nproc-per-node=2 contrib/sglang_moba/check_hccl.py
 
 回传两端提交号、wheel SHA256、实际模块路径、启动参数、用例通过数及跳过原因。失败时附上最小输入形状、执行模式、日志和首个异常堆栈。没有模型或多机环境的场景单独标记为未验证。
 
-### 合并前实测基线
+### 算子实测基线
 
-`dbd0041f` 的完整 wheel 在原验证环境中通过 43 项新增测试、38 项常规回归、9 项附加检查及双卡 HCCL。该结果未覆盖合并后的精度回归和真实模型端到端推理。环境中 `cannbot-dsl` 为 0.8.5，CANN 9.2.0 的依赖配置要求 0.8.0。若启用相关 DSL 后端，需另行核实兼容性。
+`dbd0041f` 的完整 wheel 在原验证环境中通过 43 项新增测试、38 项常规回归、9 项附加检查及双卡 HCCL。真实模型端到端推理仍需人工验证。环境中 `cannbot-dsl` 为 0.8.5，CANN 9.2.0 的依赖配置要求 0.8.0。若启用相关 DSL 后端，需另行核实兼容性。
 
 Ascend 950 DT，CANN 9.2.0，torch_npu 2.13.0，Triton Ascend 3.6.0.post3。下表只统计 `select_moba_blocks_graph_safe`，8 行、D=256、topk=512、FP32 pooled query、BF16 route cache，各行均使用连续物理块号。预热后用 NPU Event 计量 30 次图回放的平均耗时。实际服务的随机页映射、批量和 TP 通信会影响耗时。
 

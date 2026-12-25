@@ -62,18 +62,10 @@ def _kda_gate_fwd_kernel(
         activated = lower_bound * tl.sigmoid(-neg_exp_a * gate)
     else:
         scaled = gate * beta
-        exp_scaled = tl.exp(scaled)
-        rounded_sum = 1.0 + exp_scaled
-        # Compensate the rounding of 1+exp(x), including its negative tail.
-        log1p_exp = tl.where(
-            rounded_sum == 1.0,
-            exp_scaled,
-            tl.log(rounded_sum) * (exp_scaled / (rounded_sum - 1.0)),
-        )
         softplus = tl.where(
             scaled > threshold,
             gate,
-            log1p_exp / beta,
+            tl.log(1.0 + tl.exp(scaled)) / beta,
         )
         activated = neg_exp_a * softplus
     tl.store(out_ptr, activated.to(y.dtype.element_ty), boundary_check=(0, 1))

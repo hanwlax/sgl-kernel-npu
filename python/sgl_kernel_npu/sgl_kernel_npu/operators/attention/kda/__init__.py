@@ -1,4 +1,4 @@
-from .chunk_kda_fwd import chunk_kda_fwd, store_kda_state_
+from .chunk_kda_fwd import chunk_kda_fwd
 from .fused_kda_gate import fused_kda_gate
 from .kda_extend import kda_extend
 from .kda_head_padding import (
@@ -18,5 +18,4 @@ __all__ = [
     "pad_kda_state",
     "pad_last_dim",
     "slice_kda_state",
-    "store_kda_state_",
 ]
