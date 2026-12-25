@@ -531,8 +531,8 @@ def _attention(
         return torch.empty_like(q)
     if not pages.numel() or max_seqlen_q < 1:
         raise ValueError("nonempty queries require pages and a positive max_seqlen_q")
-    impl = "auto"
-    ids, counts = attention.qsa_sort_count_groups(block_ids.contiguous(), impl=impl)
+    # Keep the MoBA path on CANN even when generic GBSA precision is overridden.
+    ids, counts = attention.qsa_sort_count_groups(block_ids.contiguous(), impl="triton")
     shape = [1, block_size]
     options = {
         "cu_seqlens_q": cu_seqlens_q.contiguous(),
@@ -554,6 +554,7 @@ def _attention(
         shape,
         max_seqlen_q=max_seqlen_q,
         max_seqlen_kv=pages.size(1) * GBSA_PAGE_SIZE,
+        impl="cann_ops_transformer",
         **options,
     )
     out, _ = attention.generic_block_sparse_attention(
@@ -566,7 +567,7 @@ def _attention(
         metadata=schedule,
         block_table=pages.contiguous(),
         softmax_scale=softmax_scale,
-        impl=impl,
+        impl="cann_ops_transformer",
         **options,
     )
     return out

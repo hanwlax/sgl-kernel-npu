@@ -1,5 +1,7 @@
 """MoBA unit tests and Ascend integration including real graph replay."""
 
+import importlib
+
 import pytest
 import torch
 from sgl_kernel_npu.operators.attention import moba as m
@@ -148,7 +150,17 @@ def _attention(q, kv, ids, pages, lens, cu, max_q, impl="auto", page_size=256):
 
 @pytest.mark.parametrize("length", [512, 2100])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_paged_attention(length, dtype):
+def test_paged_attention(length, dtype, monkeypatch):
+    # The generic precision override must not route MoBA into a native backend.
+    gbsa = importlib.import_module(
+        "sgl_kernel_npu.operators.attention.generic_block_sparse_attention"
+    )
+    monkeypatch.setenv("SGL_KERNEL_NPU_GBSA_PRECISION", "fp32")
+
+    def reject_fp32(*args, **kwargs):
+        pytest.fail("MoBA must dispatch directly to CANN GBSA")
+
+    monkeypatch.setattr(gbsa, "_fp32_impl", reject_fp32)
     torch.manual_seed(103)
     n = length if length == 512 else 3
     p = (length + 255) // 256

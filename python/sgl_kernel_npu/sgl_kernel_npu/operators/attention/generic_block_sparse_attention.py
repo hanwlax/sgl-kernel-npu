@@ -2,6 +2,7 @@
 
 from ..utils.cann import detect_cann_version
 from ..utils.registry import get_impl_by_name, register_impl, register_operator
+from ..utils.precision import fp32_requested, require_fp32
 
 OP = "attention.generic_block_sparse_attention"
 METADATA_OP = "attention.generic_block_sparse_attention_metadata"
@@ -108,7 +109,6 @@ def generic_block_sparse_attention_metadata(
     )
 
 
-@register_impl(OP, "auto")
 @register_impl(OP, "cann_ops_transformer")
 def _cann_impl(*args, **kwargs):
     ops = _load_cann_ops()
@@ -127,6 +127,22 @@ def _native_impl(*args, **kwargs):
 
         _native_fn = generic_block_sparse_attention
     return _native_fn(*args, **kwargs)
+
+
+@register_impl(OP, "fp32")
+def _fp32_impl(*args, **kwargs):
+    q = args[0] if args else kwargs["q"]
+    require_fp32(q.device, OP)
+    from ...implementation.torch_native.attention.gbsa_fp32 import gbsa_fp32
+
+    return gbsa_fp32(*args, **kwargs)
+
+
+@register_impl(OP, "auto")
+def _auto_impl(*args, **kwargs):
+    if fp32_requested("GBSA"):
+        return _fp32_impl(*args, **kwargs)
+    return _cann_impl(*args, **kwargs)
 
 
 @register_operator(OP)
@@ -195,7 +211,10 @@ def generic_block_sparse_attention(
     residual_block_mode (int): 1 adds the partial KV tail outside the ID list.
     is_consistent_topk (bool): Whether query blocks share a TopK limit per head.
     attention_out_dtype (torch.dtype or None): Output dtype for quantized inputs.
-    impl (str): auto selects cann_ops_transformer. torch_native checks paged
+    impl (str): auto selects cann_ops_transformer. SGL_KERNEL_NPU_GBSA_PRECISION=fp32
+        routes auto to graph-compatible FP32 softmax/PV (unquantized TND/PA_BBND only).
+        Explicit fp32 selects this mode irrespective of the environment.
+        It requires HF32 matmul to be disabled. torch_native checks paged
         TND attention in FP32.
     """
     return get_impl_by_name(OP, impl)(
