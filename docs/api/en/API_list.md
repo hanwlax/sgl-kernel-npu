@@ -17,6 +17,12 @@
 | [kv_quant_sparse_flash_attention_torch_npu](operators/attention/kv_quant_sparse_flash_attention_torch_npu.md) | `ops-transformer`, `torch_native` |
 | [fused_scatter_copy_sparse_flash_attention_split](operators/attention/fused_scatter_copy_sparse_flash_attention_split.md) | `ascendc`, `torch_native` |
 | [mla_prolog_v3](operators/attention/mla_prolog_v3.md) | `ops-transformer`, `torch_native` |
+| [moba_block_sparse_attention](operators/attention/moba.md) | `cann_ops_transformer` |
+| [rebuild_moba_route_keys](operators/attention/moba.md) | `triton` |
+| [select_moba_blocks](operators/attention/moba.md) | `triton` + CANN TopK |
+| [select_moba_blocks_graph_safe](operators/attention/moba.md) | `triton` + CANN TopK |
+| [update_moba_route_cache](operators/attention/moba.md) | `triton` |
+| [update_moba_route_cache_graph_safe](operators/attention/moba.md) | `triton` |
 | [paged_attention](operators/attention/paged_attention.md) | `ascend-transformer-boost`, `torch_native` |
 | [paged_attention_mla](operators/attention/paged_attention_mla.md) | `ascend-transformer-boost`, `torch_native` |
 | [dtype_cast](operators/data_move/dtype_cast.md) | `ops-math`, `torch_native` |
@@ -37,6 +43,7 @@
 | [scatter_pa_kv_cache](operators/mem_cache/scatter_pa_kv_cache.md) | `ops-transformer`, `torch_native` |
 | [add_rms_norm](operators/norm/add_rms_norm.md) | `ops-nn`, `torch_native` |
 | [rms_norm](operators/norm/rms_norm.md) | `ops-nn`, `torch_native` |
+| [dequant_mxfp8_weight](operators/quant/dequant_mxfp8_weight.md) | `triton` |
 | [dynamic_block_quant](operators/quant/dynamic_block_quant.md) | `ops-nn`, `torch_native` |
 | [dynamic_dual_level_mx_quant](operators/quant/dynamic_dual_level_mx_quant.md) | `ops-nn`, `torch_native` |
 | [dynamic_mx_quant](operators/quant/dynamic_mx_quant.md) | `ops-nn`, `torch_native` |
@@ -255,6 +262,7 @@ installation steps; see
 | [paged_attention_sink_decode](operators/attention/paged_attention_sink_decode.md) | `triton`, `torch_native` |
 | [fused_gdn_gating_without_sigmoid](operators/attention/gdn/fused_gdn_gating_without_sigmoid.md) | `triton`, `torch_native` |
 | [fused_kda_gate](operators/attention/kda/fused_kda_gate.md) | `triton`, `torch_native` |
+| [kda_extend](operators/attention/kda/kda_extend.md) | `ascendc` + Triton |
 | [kda_target_verify](operators/attention/kda/kda_target_verify.md) | `triton`, `torch_native` |
 | [causal_conv1d_fn](operators/mamba/causal_conv1d_fn.md) | `torch_native` |
 | [causal_conv1d_update](operators/mamba/causal_conv1d_update.md) | `triton`, `torch_native` |

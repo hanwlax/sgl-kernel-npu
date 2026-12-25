@@ -70,6 +70,8 @@ def chunk_kda_fwd(
 
 ## ascendc
 
+当 K < V = 128 时，Python AscendC 入口将 q、k、g、逐头偏置及状态的 K 维补齐到 128，未提供初始状态时显式传入 FP32 零状态。所有返回张量均恢复原始 K。调用方按原始 K 传入 scale。需要按槽号读写状态池的 packed prefill 可使用 [kda_extend](kda_extend.md)。
+
 支持 ARCH22 和 ARCH35。Q/K/V 使用 BF16，g 和 beta 分别支持 FP32 或 BF16；状态和中间输出布局见参数及返回值表。
 
 ## torch_native

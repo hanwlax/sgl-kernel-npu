@@ -27,6 +27,7 @@ For a concrete example, follow `apply_token_bitmask` from its [public API](../py
 
 ## Component guides · 组件文档
 
+- [MoBA, KDA and shared KV / SGLang 接入指南](../contrib/sglang_moba/README.md)
 - [Main Python package / 主包源码](../python/sgl_kernel_npu/README.md)
 - [DeepEP](../python/deep_ep/README.md) · [中文](../python/deep_ep/README.md#中文) · [HCCS benchmarks / 性能数据](../python/deep_ep/README.md#deepep-ascend-performance)
 - [Torch Memory Saver](../contrib/torch_memory_saver/README.md)

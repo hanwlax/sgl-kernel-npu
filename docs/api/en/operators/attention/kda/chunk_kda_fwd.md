@@ -70,6 +70,8 @@ Compute the fused Kimi Delta Attention (KDA) prefill pipeline with per-channel r
 
 ## ascendc
 
+For K < V = 128, the Python AscendC adapter pads q, k, g, per-head bias and the K axis of states to 128. It restores the original K in all returned tensors. Omitted initial states use explicit FP32 zeros on this path. Pass scale based on the original K. For packed prefill with slot-indexed state updates use [kda_extend](kda_extend.md).
+
 Supports ARCH22 and ARCH35. Q/K/V use BF16; g and beta independently accept FP32 or BF16. Optional state tensors use the layouts above.
 
 ## torch_native
