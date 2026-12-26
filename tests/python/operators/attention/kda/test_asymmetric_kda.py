@@ -230,3 +230,24 @@ def test_grouped_extend():
     )
     torch.testing.assert_close(y.cpu(), ref[0], atol=0.003, rtol=0.02)
     torch.testing.assert_close(states[1:].cpu(), ref[1], atol=0.012, rtol=0.02)
+
+
+@pytest.mark.skipif(
+    not hasattr(torch.ops.npu, "cce_kda_transfer_state"),
+    reason="requires cce_kda_head_padding",
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_strided_state_slots(dtype):
+    from sgl_kernel_npu.implementation.cce.attention.kda import head_padding
+
+    pool = torch.randn(8, 3, 128, 64).to(dtype)
+    storage = pool.npu()
+    slots = torch.tensor([1, -1, 3, 9], dtype=torch.int32).npu()
+    packed = head_padding.transfer(storage[::2], slots, 128)
+    expected = torch.zeros(4, 3, 128, 128)
+    expected[:3, :, :, :64] = pool[[2, 0, 6]].float()
+    torch.testing.assert_close(packed.cpu(), expected, rtol=0, atol=0)
+    updates = torch.randn_like(expected)
+    head_padding.transfer(storage[::2], slots, 128, updates.npu())
+    pool[[2, 6]] = updates[[0, 2], :, :, :64].to(dtype)
+    torch.testing.assert_close(storage.cpu(), pool, rtol=0, atol=0)

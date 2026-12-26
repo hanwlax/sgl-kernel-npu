@@ -5,7 +5,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ...cce import LEXUS25_ENABLED
+from ...cce import HAS_MOBA_ROUTING, HAS_ROW_TRANSFER
 
 
 @triton.jit
@@ -454,23 +454,17 @@ def mapped_rows(x, ids, dst=None, scale=None):
         raise ValueError("expected compatible source and destination rows")
     if not ids.numel():
         return dst
-    n = dst.size(0) if write else x.size(0)
-    width = (x.numel() if write else dst.numel()) // ids.numel()
-    block = min(4096, max(16, triton.next_power_of_2(width)))
     pointer = scale if isinstance(scale, torch.Tensor) else None
     if pointer is not None and (pointer.numel() != 1 or pointer.device != x.device):
         raise ValueError("expected a scalar scale on the cache device")
     scalar = float(scale) if pointer is None and scale is not None else None
-    if LEXUS25_ENABLED:
-        torch.ops.npu.lexus25_rows(
-            x.contiguous(),
-            ids.contiguous(),
-            dst,
-            pointer,
-            1.0 if scalar is None else scalar,
-            write,
-        )
-        return dst
+    if HAS_ROW_TRANSFER:
+        from ...cce.data_move import row_transfer
+
+        return row_transfer.mapped_rows(x, ids, dst, pointer, scalar, write)
+    n = dst.size(0) if write else x.size(0)
+    width = (x.numel() if write else dst.numel()) // ids.numel()
+    block = min(4096, max(16, triton.next_power_of_2(width)))
     _rows[(ids.numel(), triton.cdiv(width, block))](
         x.contiguous(), ids.contiguous(), dst, n, scalar, pointer, width, block, write
     )
@@ -484,8 +478,10 @@ def _sequence(cu, n, B: tl.constexpr):
 
 
 def decode_boundaries(ids):
-    if LEXUS25_ENABLED:
-        return torch.ops.npu.lexus25_sequence(ids)
+    if HAS_MOBA_ROUTING:
+        from ...cce.attention import moba
+
+        return moba.decode_boundaries(ids)
     cu = ids.new_empty((ids.numel() + 1,), dtype=torch.int64)
     _sequence[(triton.cdiv(cu.numel(), 256),)](cu, cu.numel(), 256)
     return cu

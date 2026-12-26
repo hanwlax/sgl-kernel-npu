@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "qsa_sort_count_groups.h"
+#include "../../common/simt.h"
+
+namespace sgl::cce_ops::qsa_sort_count_groups {
+// Bitonic network for the GBSA contract of exactly 512 IDs. Exchanges inside
+// each warp stay in registers, cross-warp exchanges use 2 KiB of shared UB.
+ENTRY void sort(Sort a, int bid, int blocks, __ubuf__ int *scratch)
+{
+    int lane = threadIdx.x;
+    for (int64_t r = bid; r < a.count; r += blocks) {
+        int64_t i = r * Threads + lane;
+        int x = data<int>(a.x)[i];
+        int count = __reduce_add(int(x >= 0));
+        if (lane % Warp == 0) scratch[lane / Warp] = count;
+        __syncthreads();
+        if (lane < Warp) {
+            int total = __reduce_add(lane < Warps ? scratch[lane] : 0);
+            if (lane == 0) data<int>(a.counts)[r] = total;
+        }
+        x = x < 0 ? 16777215 : x;
+        for (int span = 2; span <= Threads; span *= 2) {
+            for (int dist = span / 2; dist; dist /= 2) {
+                int other;
+                if (dist >= Warp) {
+                    __syncthreads();
+                    scratch[lane] = x;
+                    __syncthreads();
+                    other = scratch[lane ^ dist];
+                } else {
+                    other = __shfl_xor(x, dist);
+                }
+                bool high = ((lane & span) != 0) != ((lane & dist) != 0);
+                if (high ? other > x : other < x) x = other;
+            }
+        }
+        data<int>(a.out)[i] = x;
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ [aicore] __vector__ void cce_qsa_sort_count_groups(Sort a)
+{
+    auto scratch = reinterpret_cast<__ubuf__ int *>(0);
+    cce::async_invoke<sort>(dim3(Threads), a, (int)get_block_idx(), (int)get_block_num(), scratch);
+}
+
+SGL_CCE_LAUNCHER(launchSort, cce_qsa_sort_count_groups, Sort)
+}  // namespace sgl::cce_ops::qsa_sort_count_groups

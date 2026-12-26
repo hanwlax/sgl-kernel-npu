@@ -86,21 +86,33 @@ Use `--artifact run` to build a standalone native installer. Its `--install-path
 
 A `.run` contains the selected repository-built native artifacts. AI Core and AICPU selections supply CANN resources. HOST and CCE selections supply static archives that the wheel build links with the Torch adapters into `libsgl_kernel_npu.so`. When installing a package with no AI Core selection (including HOST-only or CCE-only), pass `--force` to the installer. These packages omit the AI Core tiling library. The [native build](../python/sgl_kernel_npu/build_tools/cann.py) uses this flag and then checks the files for the actual selection. A CANN-only `.run` can be built without Torch. A `.run` selecting a HOST implementation also needs PyTorch, `torch_npu` and the Python development headers.
 
-## Lexus25 CCE wheel for Ascend 950
+## CCE operators for Ascend 950
 
-On `dev-1222-cce`, full arch 3510 builds include `cce_lexus25` by default. The following example uses CANN 9.2.0. No runtime switch is needed. The wheel keeps the same package name, imports, signatures and tensor layouts. Restart consumers after replacing the wheel.
+Full arch 3510 builds include the following groups. Each group is registered separately and can be selected with `--ops`. The public Python functions keep the same signatures and tensor layouts. The default dispatcher checks for each group independently. No runtime switch is needed.
+
+| Build ID | Function |
+| --- | --- |
+| `cce_moba_routing` | Query layout and pooling, routing cache, table lookups, scores, TopK packing and decode boundaries |
+| `cce_kda_head_padding` | KDA head padding, normalization, state transfers and sequence boundaries |
+| `cce_row_transfer` | Indexed row gather/scatter and MoE shard padding |
+| `cce_qsa_sort_count_groups` | Sort 512 group IDs per query and count valid entries |
+| `cce_dequant_mxfp8_weight` | Decode E4M3FN weights with UE8M0 scales |
+
+For a partial build, include `moba_topk` for MoBA selection and `chunk_kda_fwd` for KDA prefill. GBSA still uses the CANN ops_transformer dependency. Explicit `impl="triton"` selections remain available where previously supported.
+
+Build the full wheel with CANN 9.2.0 and restart consumers after installation.
 
 ```bash
 python3 setup.py --make-clean --arch-version 3510 --ops all --artifact wheel -j 48
 python3 -m pip install --no-deps --force-reinstall output/sgl_kernel_npu-*.whl
-python3 -c 'from sgl_kernel_npu.implementation.cce import LEXUS25_ENABLED; assert LEXUS25_ENABLED'
-python3 -m pytest -q tests/python/operators/attention/test_lexus25_cce.py \
+python3 -m pytest -q --enable-perf=false \
+  tests/python/operators/attention/test_cce_moba_routing.py \
   tests/python/operators/attention/test_moba.py \
   tests/python/operators/attention/kda/test_asymmetric_kda.py \
+  tests/python/operators/attention/test_qsa_sort_count_groups.py \
+  tests/python/operators/data_move/test_cce_row_transfer.py \
   tests/python/operators/quant/test_dequant_mxfp8_weight.py
 ```
-
-By default CCE handles MoBA query layout and pooling, routing cache updates, table lookups, scoring and index packing, GBSA sorting and counting, row transfers, KDA prefill normalization, padding and state transfers, and MXFP8 dequantization. TopK and GBSA still use CANN. The KDA prefill core still uses AscendC. Existing explicit `impl="triton"` selections remain available. To build the standard variant, set `SGL_LEXUS25_CCE=0` at build time. Use `--make-clean` when switching variants.
 
 ## AICPU
 

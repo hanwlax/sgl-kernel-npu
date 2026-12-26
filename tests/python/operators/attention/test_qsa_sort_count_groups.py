@@ -40,3 +40,21 @@ def test_reject_incomplete_topk_width():
 
     with pytest.raises(ValueError, match="512"):
         qsa_sort_count_groups(generate_data((1, 511)))
+
+
+def test_sort_duplicates_padding_and_tails():
+    from sgl_kernel_npu.operators import attention
+    from sgl_kernel_npu.operators.utils.registry import get_impl
+
+    if not hasattr(torch.ops.npu, "cce_qsa_sort_count_groups"):
+        pytest.skip("requires cce_qsa_sort_count_groups")
+    op = attention.qsa_sort_count_groups
+    assert get_impl(op, "auto") is get_impl(op, "cce")
+    assert get_impl(op, "triton") is not get_impl(op, "cce")
+    x = torch.randint(-100, 200, (119, 512), dtype=torch.int32, device="cpu")
+    x[0] = -1
+    x[1] = torch.arange(511, -1, -1, dtype=torch.int32, device="cpu")
+    y, counts = op(x.npu())
+    expected = x.masked_fill(x < 0, 16777215).sort(dim=-1).values
+    torch.testing.assert_close(y.cpu(), expected.unsqueeze(0))
+    torch.testing.assert_close(counts.cpu(), (x >= 0).sum(-1).int().unsqueeze(0))

@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "moba_routing.h"
+#include "../../common/simt.h"
+
+namespace sgl::cce_ops::moba_routing {
+DEVICE int64_t clampIndex(int64_t x, int64_t cap)
+{
+    return x < 0 ? 0 : (x < cap ? x : cap - 1);
+}
+
+DEVICE int current(View pos, View lengths, int row, int block)
+{
+    if (lengths.ptr && indexAt(lengths, row) <= 0) return 0;
+    int64_t p = indexAt(pos, row);
+    return p > 0 ? p / block : 0;
+}
+
+// The same reduction serves TP query pooling and completed physical KV blocks.
+ENTRY void mean(Mean a, int bid, int blocks)
+{
+    FOR_EACH(i, a.rows * a.dim) {
+        int64_t row = i / a.dim;
+        int d = i % a.dim;
+        if (a.ids.ptr) {
+            int64_t slot = indexAt(a.ids, row);
+            if (slot < 0) continue;
+            if (a.pos.ptr) {
+                int64_t p = indexAt(a.pos, row);
+                bool active = a.lengths.ptr ? indexAt(a.lengths, row) > 0 : p >= a.graph;
+                if (!active || p < 0 || p % a.heads != a.heads - 1 || slot % a.heads != a.heads - 1)
+                    continue;
+                slot /= a.heads;
+            }
+            if (slot >= a.capacity) continue;
+            row = slot;
+        }
+        float sum = 0;
+        for (int h = 0; h < a.heads; ++h)
+            sum += readFloat(a.x, row * a.rowStride + h * a.headStride + d);
+        writeFloat(a.out, row * a.dim + d, sum / a.divisor);
+    }
+}
+
+ENTRY void validate(Validate a, int bid, int blocks)
+{
+    // One flag per warp. Only eager updates read this small buffer on the host.
+    int lane = threadIdx.x % Warp;
+    for (int64_t base = bid * Threads + threadIdx.x - lane; base < a.rows; base += blocks * Threads) {
+        int bad = 0;
+        if (base + lane < a.rows) {
+            int64_t p = indexAt(a.pos, base + lane);
+            int64_t s = indexAt(a.ids, base + lane);
+            bad = p >= 0 && p % a.block == a.block - 1 &&
+                (s < 0 || s >= a.capacity || s % a.block != a.block - 1);
+        }
+        int count = __reduce_add(bad);
+        if (lane == 0) data<int>(a.errors)[base / Warp] = count;
+    }
+}
+
+ENTRY void table(Table a, int bid, int blocks)
+{
+    FOR_EACH(i, a.count) {
+        int64_t r = clampIndex(indexAt(a.ids, i / a.width), a.rows);
+        int64_t c = i % a.width;
+        int64_t j = clampIndex(a.columns.ptr ? indexAt(a.columns, c) : c * a.step, a.cols);
+        int64_t slot = indexAt(a.table, r * a.s0 + j * a.s1);
+        storeIndex(a.out, i, a.columns.ptr ? slot : clampIndex(slot / a.step, a.capacity));
+    }
+}
+
+// A warp owns a candidate. Prefill shares each key across four query rows.
+// Skip invalid candidates before touching the route table, including split tails.
+template <int RowsPerKey>
+ENTRY void scores(Scores a, int bid, int blocks)
+{
+    int lane = threadIdx.x % Warp;
+    int64_t work = ((a.rows + RowsPerKey - 1) / RowsPerKey) * (int64_t)a.pitch;
+    for (int64_t i = bid * Warps + threadIdx.x / Warp; i < work; i += blocks * Warps) {
+        int r = i / a.pitch * RowsPerKey;
+        int c = i % a.pitch;
+        bool active[RowsPerKey];
+        float sum[RowsPerKey] = {};
+        bool any = false;
+        #pragma unroll
+        for (int j = 0; j < RowsPerKey; ++j) {
+            active[j] = c < a.width && r + j < a.rows && c < current(a.pos, a.lengths, r + j, a.block);
+            any |= active[j];
+        }
+        if (any) {
+            int64_t key = clampIndex(indexAt(a.ids, r * a.stride + c), a.capacity);
+            for (int d = lane; d < a.dim; d += Warp) {
+                float v = readFloat(a.keys, key * a.dim + d);
+                #pragma unroll
+                for (int j = 0; j < RowsPerKey; ++j)
+                    if (r + j < a.rows) sum[j] += v * readFloat(a.q, (int64_t)(r + j) * a.dim + d);
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < RowsPerKey; ++j) {
+            float score = __reduce_add(sum[j]);
+            if (lane == 0 && r + j < a.rows)
+                data<float>(a.out)[(int64_t)(r + j) * a.pitch + c] = active[j] ? score : -__builtin_inff();
+        }
+    }
+}
+
+// Keep queries in registers across candidate tiles. A 16-byte transaction
+// per lane covers a full 256-element BF16 key in a single warp.
+using KeyPack = uint32_t __attribute__((ext_vector_type(4)));
+
+template <int RowsPerKey>
+ENTRY void scores256(Scores a, int bid, int blocks)
+{
+    int lane = threadIdx.x % Warp, warp = threadIdx.x / Warp;
+    auto q = data<float>(a.q);
+    auto keys = data<KeyPack>(a.keys);
+    auto out = data<float>(a.out);
+    // Map independent rows to different cores before splitting the candidate dimension.
+    int tiles = (a.rows + RowsPerKey - 1) / RowsPerKey;
+    int groupSize = tiles >= blocks ? 1 : blocks / tiles;
+    int groups = blocks / groupSize;
+    int group = bid / groupSize;
+    if (group >= groups) return;
+    int first = (bid % groupSize) * Warps + warp;
+    for (int r = group * RowsPerKey; r < a.rows; r += groups * RowsPerKey) {
+        int valid[RowsPerKey];
+        int limit = 0;
+        float query[RowsPerKey][8];
+        #pragma unroll
+        for (int j = 0; j < RowsPerKey; ++j) {
+            int cur = r + j < a.rows ? current(a.pos, a.lengths, r + j, a.block) : 0;
+            valid[j] = cur < a.width ? cur : a.width;
+            limit = valid[j] > limit ? valid[j] : limit;
+            #pragma unroll
+            for (int t = 0; t < 8; ++t)
+                query[j][t] = r + j < a.rows ? q[(r + j) * 256LL + lane * 8 + t] : 0;
+        }
+        for (int64_t c = first; c < a.pitch; c += groupSize * Warps) {
+            float sums[RowsPerKey] = {};
+            if (c < limit) {
+                int64_t row = clampIndex(indexAt(a.ids, r * a.stride + c), a.capacity);
+                KeyPack key = keys[row * Warp + lane];
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    float lo = __builtin_bit_cast(float, key[t] << 16);
+                    float hi = __builtin_bit_cast(float, key[t] & 0xffff0000u);
+                    #pragma unroll
+                    for (int j = 0; j < RowsPerKey; ++j) {
+                        sums[j] += lo * query[j][2 * t];
+                        sums[j] += hi * query[j][2 * t + 1];
+                    }
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < RowsPerKey; ++j) {
+                float score = __reduce_add(sums[j]);
+                if (lane == 0 && r + j < a.rows)
+                    out[(int64_t)(r + j) * a.pitch + c] = c < valid[j] ? score : -__builtin_inff();
+            }
+        }
+    }
+}
+
+ENTRY void pack(Pack a, int bid, int blocks)
+{
+    FOR_EACH(i, (int64_t)a.rows * a.topk) {
+        int r = i / a.topk, c = i % a.topk;
+        int cur = current(a.pos, a.lengths, r, a.block);
+        int pick = c == 0 ? cur : -1;
+        if (c > 0 && c <= a.k) {
+            int64_t j = c - 1;
+            if (a.ranks.ptr) j = indexAt(a.ranks, (int64_t)r * a.k + j);
+            if (j >= 0 && j < a.candidates) {
+                int64_t logical = indexAt(a.indices, (int64_t)r * a.candidates + j);
+                if (a.ranks.ptr) logical += j / a.k * a.chunk;
+                if (logical >= 0 && logical < cur && logical < a.width) pick = logical;
+            }
+        }
+        data<int>(a.out)[i] = pick;
+    }
+}
+
+ENTRY void reorder(Reorder a, int bid, int blocks)
+{
+    FOR_EACH(i, a.count) {
+        int64_t r = i / a.width, h = r % a.heads, d = i % a.width;
+        int64_t base = (r - h) * a.width;
+        int64_t src = d < a.main ? h * a.main + d :
+            a.heads * a.main + h * (a.width - a.main) + d - a.main;
+        copyElement(a.x, a.out, base + src, i);
+    }
+}
+
+ENTRY void positive(Positive a, int bid, int blocks)
+{
+    FOR_EACH(i, a.count) {
+        int64_t x = indexAt(a.x, i);
+        storeIndex(a.out, i, x > 0 ? x : 1);
+    }
+}
+
+ENTRY void sequence(Sequence a, int bid, int blocks)
+{
+    FOR_EACH(i, a.count) {
+        data<int64_t>(a.out)[i] = i;
+    }
+}
+
+extern "C" __global__ [aicore] __vector__ void cce_moba_route_scores(Scores a)
+{
+    int bid = get_block_idx(), blocks = get_block_num();
+    bool fast = a.dim == 256 && a.q.type == F32 && a.keys.type == BF16 && !(a.keys.ptr & 15);
+    if (!a.lengths.ptr && a.rows >= 16) {
+        if (fast) cce::async_invoke<scores256<4>>(dim3(Threads), a, bid, blocks);
+        else cce::async_invoke<scores<4>>(dim3(Threads), a, bid, blocks);
+    } else {
+        if (fast) cce::async_invoke<scores256<1>>(dim3(Threads), a, bid, blocks);
+        else cce::async_invoke<scores<1>>(dim3(Threads), a, bid, blocks);
+    }
+}
+
+SGL_CCE_SIMT_KERNEL(launchMean, cce_moba_route_mean, Mean, mean)
+SGL_CCE_SIMT_KERNEL(launchValidate, cce_moba_validate_slots, Validate, validate)
+SGL_CCE_SIMT_KERNEL(launchTable, cce_moba_gather_table, Table, table)
+SGL_CCE_LAUNCHER(launchScores, cce_moba_route_scores, Scores)
+SGL_CCE_SIMT_KERNEL(launchPack, cce_moba_pack_topk, Pack, pack)
+SGL_CCE_SIMT_KERNEL(launchReorder, cce_moba_reorder_query, Reorder, reorder)
+SGL_CCE_SIMT_KERNEL(launchPositive, cce_moba_clamp_lengths, Positive, positive)
+SGL_CCE_SIMT_KERNEL(launchSequence, cce_moba_decode_boundaries, Sequence, sequence)
+}  // namespace sgl::cce_ops::moba_routing

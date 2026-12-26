@@ -11,7 +11,7 @@ from functools import partial
 
 import torch
 
-from ...implementation.cce import LEXUS25_ENABLED
+from ...implementation.cce import HAS_MOBA_ROUTING, HAS_ROW_TRANSFER
 from ..utils.registry import get_impl_by_name, register_impl, register_operator
 
 MOBA_BLOCK_SIZE = 4
@@ -118,7 +118,12 @@ def gather_moe_row_shards(shard_out, num_tokens, rank, group):
         return shard_out[:num_tokens]
     start = rank * chunk
     valid = min(chunk, max(0, num_tokens - start))
-    full = _kernels().shard(shard_out, start, valid, size)
+    if HAS_ROW_TRANSFER:
+        from ...implementation.cce.data_move.row_transfer import shard
+    else:
+        from ...implementation.triton.attention.moba import shard
+
+    full = shard(shard_out, start, valid, size)
     return group.all_reduce(full)[:num_tokens]
 
 
@@ -204,12 +209,11 @@ def moba_request_slices(seq_lens, req_rows, *, num_real):
     return result
 
 
-def _kernels(use_cce=LEXUS25_ENABLED):
+def _kernels(use_cce=HAS_MOBA_ROUTING):
     if use_cce:
-        from ...implementation.cce import lexus25
-
-        return lexus25
-    from ...implementation.triton.attention import moba
+        from ...implementation.cce.attention import moba
+    else:
+        from ...implementation.triton.attention import moba
 
     return moba
 
@@ -248,7 +252,7 @@ def _refresh(
     block_size=MOBA_BLOCK_SIZE,
     num_tokens=None,
     graph,
-    use_cce=LEXUS25_ENABLED,
+    use_cce=HAS_MOBA_ROUTING,
 ):
     if route_cache is None or (num_tokens is not None and num_tokens <= 0):
         return
@@ -278,7 +282,7 @@ def _rebuild(
     route_ids,
     *,
     block_size=MOBA_BLOCK_SIZE,
-    use_cce=LEXUS25_ENABLED,
+    use_cce=HAS_MOBA_ROUTING,
 ):
     keys = _route_storage(k_buffer, route_cache, block_size)
     _check_indices(keys.device, route_ids)
@@ -428,7 +432,7 @@ def _select_decode(
     block_size=MOBA_BLOCK_SIZE,
     topk=MOBA_TOPK,
     max_blocks=None,
-    use_cce=LEXUS25_ENABLED,
+    use_cce=HAS_MOBA_ROUTING,
 ):
     out = _selection(q_pooled, positions, route_ids, route_cache, block_size, topk)
     _check_indices(route_cache.device, seq_lens)
@@ -488,7 +492,7 @@ for _name, _fn in (
 ):
     register_impl(_name, "auto")(_fn)
     register_impl(_name, "triton")(partial(_fn, use_cce=False))
-    if LEXUS25_ENABLED:
+    if HAS_MOBA_ROUTING:
         register_impl(_name, "cce")(_fn)
 
 

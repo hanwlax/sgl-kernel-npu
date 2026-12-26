@@ -2,7 +2,7 @@
 
 import torch
 
-from ...implementation.cce import LEXUS25_ENABLED
+from ...implementation.cce import HAS_DEQUANT_MXFP8_WEIGHT
 from ..utils.registry import get_impl_by_name, register_impl, register_operator
 
 _OP = "quant.dequant_mxfp8_weight"
@@ -15,8 +15,8 @@ def _decode(weight, weight_scale, out_dtype):
     return dequant(weight, weight_scale, out_dtype)
 
 
-if LEXUS25_ENABLED:
-    from ...implementation.cce.lexus25 import dequant as _cce_impl
+if HAS_DEQUANT_MXFP8_WEIGHT:
+    from ...implementation.cce.quant.dequant_mxfp8_weight import dequant as _cce_impl
 
     register_impl(_OP, "auto")(_cce_impl)
     register_impl(_OP, "cce")(_cce_impl)

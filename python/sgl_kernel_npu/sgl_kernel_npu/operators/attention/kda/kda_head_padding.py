@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import torch
 
-from ....implementation.cce import LEXUS25_ENABLED
+from ....implementation.cce import HAS_KDA_HEAD_PADDING
 
 
 def _padding_kernels():
-    if LEXUS25_ENABLED:
-        from ....implementation.cce import lexus25
-
-        return lexus25
-    from ....implementation.triton.attention.kda import head_padding
+    if HAS_KDA_HEAD_PADDING:
+        from ....implementation.cce.attention.kda import head_padding
+    else:
+        from ....implementation.triton.attention.kda import head_padding
 
     return head_padding
 

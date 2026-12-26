@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "kda_head_padding.h"
+#include "../../common/simt.h"
+
+namespace sgl::cce_ops::kda_head_padding {
+ENTRY void state(State a, int bid, int blocks)
+{
+    FOR_EACH(i, a.count) {
+        int64_t row = i / a.target;
+        int d = i % a.target;
+        int64_t slot = indexAt(a.slots, row / a.rows);
+        bool valid = slot < a.capacity && d < a.k;
+        int64_t offset = (valid && slot > 0 ? slot : 0) * a.stride + row % a.rows * a.k + d;
+        if (a.write) {
+            if (valid && slot >= 0) writeFloat(a.pool, offset, readFloat(a.packed, i));
+        } else {
+            writeFloat(a.packed, i, valid ? readFloat(a.pool, offset) : 0.0f);
+        }
+    }
+}
+
+ENTRY void normalize(Normalize a, int bid, int blocks)
+{
+    int lane = threadIdx.x % Warp;
+    for (int64_t r = bid * Warps + threadIdx.x / Warp; r < a.rows; r += blocks * Warps) {
+        float q2 = 0, k2 = 0;
+        for (int d = lane; d < a.width; d += Warp) {
+            float q = readFloat(a.q, r * a.width + d);
+            float k = readFloat(a.k, r * a.width + d);
+            q2 += q * q;
+            k2 += k * k;
+        }
+        float qscale = 1.0f / __sqrtf(__reduce_add(q2) + 1e-6f);
+        float kscale = 1.0f / __sqrtf(__reduce_add(k2) + 1e-6f);
+        for (int d = lane; d < a.target; d += Warp) {
+            int64_t src = r * a.width + d, dst = r * a.target + d;
+            writeFloat(a.oq, dst, d < a.width ? readFloat(a.q, src) * qscale : 0);
+            writeFloat(a.ok, dst, d < a.width ? readFloat(a.k, src) * kscale : 0);
+            if (a.g.ptr) writeFloat(a.og, dst, d < a.width ? readFloat(a.g, src) : 0);
+        }
+    }
+}
+
+ENTRY void resize(Resize a, int bid, int blocks)
+{
+    FOR_EACH(i, a.count) {
+        int64_t d = i % a.dstWidth;
+        int64_t src = d < a.srcWidth ? i / a.dstWidth * a.srcWidth + d : -1;
+        copyElement(a.x, a.out, src, i);
+    }
+}
+
+ENTRY void boundaries(Boundaries a, int bid, int blocks)
+{
+    FOR_EACH(i, a.count) {
+        data<int64_t>(a.out)[i] = indexAt(a.x, i);
+    }
+}
+
+SGL_CCE_SIMT_KERNEL(launchResize, cce_kda_resize_heads, Resize, resize)
+SGL_CCE_SIMT_KERNEL(launchState, cce_kda_transfer_state, State, state)
+SGL_CCE_SIMT_KERNEL(launchNormalize, cce_kda_normalize_heads, Normalize, normalize)
+SGL_CCE_SIMT_KERNEL(launchBoundaries, cce_kda_cast_boundaries, Boundaries, boundaries)
+}  // namespace sgl::cce_ops::kda_head_padding

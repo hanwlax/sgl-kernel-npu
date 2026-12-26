@@ -64,6 +64,7 @@ function(sgl_add_cce_kernels target)
             get_filename_component(op_root "${op_root}" DIRECTORY)
             file(GLOB_RECURSE headers CONFIGURE_DEPENDS
                 "${op_root}/*.h" "${op_root}/*.hpp" "${op_root}/*.inc"
+                "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../cce/common/*.h"
                 "${PROJECT_SOURCE_DIR}/../include/*.h" "${PROJECT_SOURCE_DIR}/../include/*.hpp")
             # file(CONFIGURE) preserves the timestamp when the command is unchanged.
             file(CONFIGURE OUTPUT "${object}.command" CONTENT "${cce_compiler};${source};${flags};${headers}" @ONLY)

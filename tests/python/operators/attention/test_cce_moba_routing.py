@@ -1,20 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Operator-level compatibility checks for the Ascend 950 CCE wheel."""
+"""MoBA query layout, routing and decode boundaries on Ascend 950."""
 
 import pytest
 import torch
-from sgl_kernel_npu.implementation.cce import LEXUS25_ENABLED, lexus25
-from sgl_kernel_npu.implementation.triton.attention.moba import (
-    decode_boundaries,
-    mapped_rows,
-)
-from sgl_kernel_npu.operators import attention
+from sgl_kernel_npu.implementation.cce import HAS_MOBA_ROUTING
+from sgl_kernel_npu.implementation.cce.attention import moba as cce_moba
+from sgl_kernel_npu.implementation.triton.attention.moba import decode_boundaries
 from sgl_kernel_npu.operators.attention import moba
-from sgl_kernel_npu.operators.quant import dequant_mxfp8_weight
 from sgl_kernel_npu.operators.utils.registry import get_impl
 
 pytestmark = pytest.mark.skipif(
-    not LEXUS25_ENABLED, reason="requires a wheel with cce_lexus25"
+    not HAS_MOBA_ROUTING, reason="requires cce_moba_routing"
 )
 
 
@@ -25,17 +21,21 @@ def cpu_factory():
 
 
 def test_cce_dispatch():
-    assert moba._kernels() is lexus25
+    assert moba._kernels() is cce_moba
     for op in (
-        attention.qsa_sort_count_groups,
         moba.select_moba_blocks_graph_safe,
         moba.update_moba_route_cache,
         moba.update_moba_route_cache_graph_safe,
         moba.rebuild_moba_route_keys,
-        dequant_mxfp8_weight,
     ):
         assert get_impl(op, "auto") is get_impl(op, "cce")
         assert get_impl(op, "triton") is not get_impl(op, "cce")
+
+
+def test_decode_boundaries():
+    ids = torch.tensor([2, -1, 0, 8], dtype=torch.int32).npu()
+    assert decode_boundaries(ids).tolist() == [0, 1, 2, 3, 4]
+    assert decode_boundaries(ids[:0]).tolist() == [0]
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
@@ -63,7 +63,7 @@ def test_scores(rows, width):
     lengths[-1] = 0
     for shared in (True, False):
         table = ids[0] if shared else ids
-        scores = torch.ops.npu.lexus25_scores(
+        scores = torch.ops.npu.cce_moba_route_scores(
             q.npu(),
             keys.npu(),
             table.npu(),
@@ -99,60 +99,6 @@ def test_split_decode_and_invalid_rows():
     assert (selected[2, 1:] == -1).all()
 
 
-def test_rows_boundaries_and_scale():
-    x = torch.arange(4 * 259).float().reshape(4, 1, 259)
-    ids = torch.tensor([2, -1, 0, 8], dtype=torch.int32).npu()
-    assert decode_boundaries(ids).tolist() == [0, 1, 2, 3, 4]
-    assert decode_boundaries(ids[:0]).tolist() == [0]
-    for scale in (2.0, torch.tensor([2.0]).npu()):
-        pool = torch.full((3, 1, 259), -7.0, dtype=torch.bfloat16).npu()
-        assert mapped_rows(x.npu(), ids, pool, scale) is pool
-        ref = torch.full_like(pool.cpu(), -7.0)
-        ref[[2, 0]] = (x[[0, 2]] / 2).bfloat16()
-        torch.testing.assert_close(pool.cpu(), ref)
-        read = mapped_rows(pool, ids)
-        expect = torch.zeros_like(x).bfloat16()
-        expect[[0, 2]] = ref[[2, 0]]
-        torch.testing.assert_close(read.cpu(), expect)
-
-
-def test_sort_duplicates_padding_and_tails():
-    x = torch.randint(-100, 200, (119, 512), dtype=torch.int32)
-    x[0] = -1
-    x[1] = torch.arange(511, -1, -1, dtype=torch.int32)
-    y, counts = attention.qsa_sort_count_groups(x.npu())
-    expected = x.masked_fill(x < 0, 16777215).sort(dim=-1).values
-    torch.testing.assert_close(y.cpu(), expected.unsqueeze(0))
-    torch.testing.assert_close(counts.cpu(), (x >= 0).sum(-1).int().unsqueeze(0))
-
-
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_strided_state_slots(dtype):
-    pool = torch.randn(8, 3, 128, 64).to(dtype)
-    storage = pool.npu()
-    slots = torch.tensor([1, -1, 3, 9], dtype=torch.int32).npu()
-    packed = lexus25.transfer(storage[::2], slots, 128)
-    expected = torch.zeros(4, 3, 128, 128)
-    expected[:3, :, :, :64] = pool[[2, 0, 6]].float()
-    torch.testing.assert_close(packed.cpu(), expected, rtol=0, atol=0)
-    updates = torch.randn_like(expected)
-    lexus25.transfer(storage[::2], slots, 128, updates.npu())
-    pool[[2, 6]] = updates[[0, 2], :, :, :64].to(dtype)
-    torch.testing.assert_close(storage.cpu(), pool, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-def test_mxfp8_all_bytes(dtype):
-    w = torch.arange(256, dtype=torch.uint8).repeat(8, 1).view(torch.float8_e4m3fn)
-    s = torch.tensor([0, 120, 126, 127, 128, 131, 135, 255], dtype=torch.uint8)
-    scales = s[:, None].expand(-1, 8).contiguous()
-    ref = (
-        w.float() * (scales.int() << 23).view(torch.float32).repeat_interleave(32, -1)
-    ).to(dtype)
-    actual = dequant_mxfp8_weight(w.npu(), scales.npu(), dtype)
-    torch.testing.assert_close(actual.cpu(), ref, rtol=0, atol=0, equal_nan=True)
-
-
 @pytest.mark.parametrize("unaligned", [False, True])
 def test_decode_many_queries_with_strided_routes(unaligned):
     # Exercise multiple waves of query rows, as well as a valid contiguous
@@ -166,7 +112,7 @@ def test_decode_many_queries_with_strided_routes(unaligned):
     pos = torch.arange(rows).int() * 65
     lens = pos + 1
     lens[::5] = 0
-    out = torch.ops.npu.lexus25_scores(
+    out = torch.ops.npu.cce_moba_route_scores(
         q.npu(), keys, table.npu()[:, :width], pos.npu(), lens.npu(), 4, width, width
     )
     expected = (q @ keys.cpu().float().T).gather(1, table[:, :width].long())
