@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qsa_sort_count_groups.h"
-#include "../../common/simt.h"
+#include "../../common/sort_ids.h"
 
 namespace sgl::cce_ops::qsa_sort_count_groups {
 // Bitonic network for the GBSA contract of exactly 512 IDs. Exchanges inside
@@ -19,21 +19,7 @@ ENTRY void sort(Sort a, int bid, int blocks, __ubuf__ int *scratch)
             if (lane == 0) data<int>(a.counts)[r] = total;
         }
         x = x < 0 ? 16777215 : x;
-        for (int span = 2; span <= Threads; span *= 2) {
-            for (int dist = span / 2; dist; dist /= 2) {
-                int other;
-                if (dist >= Warp) {
-                    __syncthreads();
-                    scratch[lane] = x;
-                    __syncthreads();
-                    other = scratch[lane ^ dist];
-                } else {
-                    other = __shfl_xor(x, dist);
-                }
-                bool high = ((lane & span) != 0) != ((lane & dist) != 0);
-                if (high ? other > x : other < x) x = other;
-            }
-        }
+        x = sortIds(x, scratch);
         data<int>(a.out)[i] = x;
         __syncthreads();
     }

@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "kda_asymmetric.h"
+#include "../../common/simt.h"
+
+namespace sgl::cce_ops::kda_asymmetric {
+// One warp prepares one token. The recurrent loop then reuses this tile
+// across all V rows of the block, keeping the actual 64-wide state in registers.
+// Limit the block to 256 threads so per-thread stack and the tile fit in UB.
+constexpr int TileWarps = 8;
+struct Tile {
+    float q[TileWarps][K], k[TileWarps][K], decay[TileWarps][K], beta[TileWarps];
+};
+
+DEVICE float sigmoid(float x)
+{
+    return 1.0f / (1.0f + __expf(-x));
+}
+
+DEVICE float rounded(float x)
+{
+    return static_cast<float>(static_cast<bfloat16_t>(x));
+}
+
+DEVICE __attribute__((always_inline)) void prepare(const Params &a, __ubuf__ Tile *tile, int t, int h)
+{
+    int w = threadIdx.x / Warp, lane = threadIdx.x % Warp;
+    int qh = h / (a.valueHeads / a.heads);
+    int64_t qi = t * a.qs + qh * K + lane;
+    int64_t ki = t * a.ks + qh * K + lane;
+    float q0 = static_cast<float>(data<bfloat16_t>(a.q)[qi]);
+    float q1 = static_cast<float>(data<bfloat16_t>(a.q)[qi + Warp]);
+    float k0 = static_cast<float>(data<bfloat16_t>(a.k)[ki]);
+    float k1 = static_cast<float>(data<bfloat16_t>(a.k)[ki + Warp]);
+    float nq = 1.0f / __sqrtf(__reduce_add(q0*q0 + q1*q1) + 1.e-6f);
+    float nk = 1.0f / __sqrtf(__reduce_add(k0*k0 + k1*k1) + 1.e-6f);
+    tile->q[w][lane] = rounded(q0*nq) * 0.125f;
+    tile->q[w][lane + Warp] = rounded(q1*nq) * 0.125f;
+    tile->k[w][lane] = rounded(k0*nk);
+    tile->k[w][lane + Warp] = rounded(k1*nk);
+    float rate = a.decay.ptr ? __expf(readFloat(a.decay, h)) : 0;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        int d = lane + i * Warp;
+        float g = readFloat(a.g, t*a.gs + h*K + d);
+        if (a.decay.ptr) {
+            if (a.bias.ptr) g += readFloat(a.bias, h*K + d);
+            g = a.lower * sigmoid(rate * g);
+        }
+        tile->decay[w][d] = __expf(g);
+    }
+    if (!lane) {
+        float b = readFloat(a.beta, t*a.bs + h);
+        tile->beta[w] = a.decay.ptr ? sigmoid(b) : b;
+    }
+}
+
+// Count preceding chunks only when the caller requests prefix snapshots.
+DEVICE __attribute__((always_inline)) int chunkBase(const Params &a, int seq)
+{
+    int base = 0;
+    for (int i = 0; i < seq; ++i) {
+        int64_t lo = indexAt(a.offsets, i), hi = indexAt(a.offsets, i + 1);
+        if (lo >= 0 && hi <= a.tokens && hi > lo) base += (hi - lo + Chunk - 1) / Chunk;
+    }
+    return base;
+}
+
+template<int Rows>
+__simt_vf__ __launch_bounds__(256) inline void recurrent(Params a, int bid, int blocks, __ubuf__ Tile *tile)
+{
+    constexpr int Parts = V / (TileWarps * Rows);
+    int lane = threadIdx.x % Warp, warp = threadIdx.x / Warp;
+    int64_t tasks = int64_t(a.sequences) * a.valueHeads * Parts;
+    for (int64_t task = bid; task < tasks; task += blocks) {
+        int seq = task / (a.valueHeads * Parts);
+        int h = task / Parts % a.valueHeads;
+        int v = task % Parts * (TileWarps * Rows) + warp;
+        int64_t start = indexAt(a.offsets, seq), end = indexAt(a.offsets, seq + 1);
+        if (start < 0 || end > a.tokens || start >= end) continue;
+        int64_t slot = indexAt(a.slots, seq);
+        bool valid = slot >= 0 && slot < a.capacity;
+        int64_t first = (valid ? slot : 0) * a.poolStride + (h*V + v)*K + lane;
+        int chunk = a.snapshots.ptr ? chunkBase(a, seq) : 0;
+        float s0[Rows], s1[Rows];
+        #pragma unroll
+        for (int j = 0; j < Rows; ++j) {
+            int64_t idx = first + j*TileWarps*K;
+            s0[j] = valid ? readFloat(a.pool, idx) : 0;
+            s1[j] = valid ? readFloat(a.pool, idx + Warp) : 0;
+        }
+        for (int64_t t = start; t < end; t += TileWarps) {
+            if (t + warp < end) prepare(a, tile, t + warp, h);
+            if (a.snapshots.ptr && (t-start) % Chunk == 0 && chunk < a.chunks) {
+                int64_t dst = ((int64_t(chunk++) * a.valueHeads + h)*V + v)*K + lane;
+                #pragma unroll
+                for (int j = 0; j < Rows; ++j) {
+                    data<bfloat16_t>(a.snapshots)[dst + j*TileWarps*K] = static_cast<bfloat16_t>(s0[j]);
+                    data<bfloat16_t>(a.snapshots)[dst + j*TileWarps*K + Warp] = static_cast<bfloat16_t>(s1[j]);
+                }
+            }
+            __syncthreads();
+            for (int i = 0; i < TileWarps && t+i < end; ++i) {
+                float k0 = tile->k[i][lane], k1 = tile->k[i][lane + Warp];
+                float q0 = tile->q[i][lane], q1 = tile->q[i][lane + Warp];
+                float g0 = tile->decay[i][lane], g1 = tile->decay[i][lane + Warp];
+                float beta = tile->beta[i];
+                #pragma unroll
+                for (int j = 0; j < Rows; ++j) {
+                    int col = v + j*TileWarps;
+                    float x = static_cast<float>(data<bfloat16_t>(a.v)[(t+i)*a.vs + h*V + col]);
+                    s0[j] *= g0;
+                    s1[j] *= g1;
+                    float delta = beta * (x - __reduce_add(k0*s0[j] + k1*s1[j]));
+                    s0[j] += k0 * delta;
+                    s1[j] += k1 * delta;
+                    float y = __reduce_add(q0*s0[j] + q1*s1[j]);
+                    if (!lane) data<bfloat16_t>(a.output)[((t+i)*a.valueHeads+h)*V + col] = static_cast<bfloat16_t>(y);
+                }
+            }
+            __syncthreads();
+        }
+        if (valid) {
+            #pragma unroll
+            for (int j = 0; j < Rows; ++j) {
+                writeFloat(a.pool, first + j*TileWarps*K, s0[j]);
+                writeFloat(a.pool, first + j*TileWarps*K + Warp, s1[j]);
+            }
+        }
+    }
+}
+
+extern "C" __global__ [aicore] __vector__ void cce_kda_asymmetric(Params a)
+{
+    auto tile = reinterpret_cast<__ubuf__ Tile *>(0);
+    int bid = get_block_idx(), blocks = get_block_num();
+    if (int64_t(a.sequences)*a.valueHeads <= 16)
+        cce::async_invoke<recurrent<2>>(dim3(TileWarps * Warp), a, bid, blocks, tile);
+    else
+        cce::async_invoke<recurrent<4>>(dim3(TileWarps * Warp), a, bid, blocks, tile);
+}
+SGL_CCE_LAUNCHER(launch, cce_kda_asymmetric, Params)
+}  // namespace sgl::cce_ops::kda_asymmetric

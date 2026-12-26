@@ -88,17 +88,19 @@ wheel 文件名的构建标签包括架构、`all` 或 `custom`、实际原生�
 
 ## Ascend 950 CCE 算子
 
-arch 3510 的全量构建默认包含下列五组算子。每组独立注册，可通过 `--ops` 按需选择。Python 公开接口的签名和张量布局保持不变，默认分发逻辑会逐组检查可用的实现，运行时无需新增环境变量。
+arch 3510 的全量构建默认包含下列七组算子，每组可以用 `--ops` 单独选择。融合入口和迁移步骤见 [SGLang 接入指南](../contrib/sglang_moba/README.md)。
 
 | 构建 ID | 功能 |
 | --- | --- |
+| `cce_moba_block_select` | 直接从页表取路由键，融合打分、选块、排序和计数 |
+| `cce_kda_asymmetric` | 原生 K=64、V=128 的归一化、门控、递推与槽位写回 |
 | `cce_moba_routing` | 查询重排与池化、路由缓存、查表、打分、TopK 索引打包和解码边界 |
 | `cce_kda_head_padding` | KDA 头维度补齐与裁剪、归一化、状态搬运和序列边界转换 |
 | `cce_row_transfer` | 按索引读取和写入行、MoE 分片补零 |
 | `cce_qsa_sort_count_groups` | 对每个查询的 512 个块 ID 排序并统计有效数量 |
 | `cce_dequant_mxfp8_weight` | 使用 UE8M0 缩放因子反量化 E4M3FN 权重 |
 
-按需构建时，MoBA 选块还需要 `moba_topk`，KDA 预填充还需要 `chunk_kda_fwd`。GBSA 继续使用 CANN 的 ops_transformer 依赖。原先支持 `impl="triton"` 的接口仍可显式选择 Triton。
+融合路径使用 `cce_moba_routing`、`cce_moba_block_select`、`cce_kda_asymmetric` 和 CANN ops_transformer 的 GBSA。原有选块和补齐路径另需 `moba_topk` 和 `chunk_kda_fwd`。
 
 以下命令使用 CANN 9.2.0 构建全量 wheel。替换 wheel 后需重启使用该包的进程。
 
@@ -106,6 +108,8 @@ arch 3510 的全量构建默认包含下列五组算子。每组独立注册，�
 python3 setup.py --make-clean --arch-version 3510 --ops all --artifact wheel -j 48
 python3 -m pip install --no-deps --force-reinstall output/sgl_kernel_npu-*.whl
 python3 -m pytest -q --enable-perf=false \
+  tests/python/operators/attention/test_moba_block_select.py \
+  tests/python/operators/attention/kda/test_kda_asymmetric.py \
   tests/python/operators/attention/test_cce_moba_routing.py \
   tests/python/operators/attention/test_moba.py \
   tests/python/operators/attention/kda/test_asymmetric_kda.py \

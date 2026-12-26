@@ -12,6 +12,7 @@ from functools import partial
 import torch
 
 from ...implementation.cce import HAS_MOBA_ROUTING, HAS_ROW_TRANSFER
+from ..utils.generation import Generation
 from ..utils.registry import get_impl_by_name, register_impl, register_operator
 
 MOBA_BLOCK_SIZE = 4
@@ -496,6 +497,34 @@ for _name, _fn in (
         register_impl(_name, "cce")(_fn)
 
 
+_BLOCK_SELECT = "attention.moba_block_select"
+
+
+@register_impl(_BLOCK_SELECT, "auto", supported_generations=[Generation.ARCH35])
+@register_impl(_BLOCK_SELECT, "cce", supported_generations=[Generation.ARCH35])
+def _block_select(q_pooled, positions, pages, seq_lens, route_cache, cu_seqlens_q):
+    if not hasattr(torch.ops.npu, "cce_moba_block_select"):
+        raise RuntimeError("Rebuild the wheel with cce_moba_block_select")
+    return torch.ops.npu.cce_moba_block_select(
+        q_pooled, positions, pages, seq_lens, route_cache, cu_seqlens_q
+    )
+
+
+@register_operator(_BLOCK_SELECT)
+def moba_block_select(
+    q_pooled, positions, pages, seq_lens, route_cache, *, cu_seqlens_q=None, impl="auto"
+):
+    """Return GBSA-ready ascending logical IDs [1,T,512] and counts [1,T].
+
+    Pages are physical 128-token pages. Pass packed query boundaries for
+    prefill, omit for one query per request. The current block is mandatory.
+    Equal FP32 scores prefer the earlier logical block.
+    """
+    return get_impl_by_name(_BLOCK_SELECT, impl)(
+        q_pooled, positions, pages, seq_lens, route_cache, cu_seqlens_q
+    )
+
+
 _ATTN = "attention.moba_block_sparse_attention"
 
 
@@ -532,9 +561,25 @@ def _attention(
         num_kv_heads=num_kv_heads,
         head_dim=q.size(2),
     )
-    _check_indices(q.device, pages, cu_seqlens_q, seq_lens, block_ids)
-    if block_ids.dtype != torch.int32 or block_ids.shape != (q.size(0), MOBA_TOPK):
-        raise ValueError("block_ids must be int32 [T,512]")
+    _check_indices(q.device, pages, cu_seqlens_q, seq_lens)
+    selected = isinstance(block_ids, tuple)
+    if selected:
+        ids, counts = block_ids
+        _check_indices(q.device, ids, counts)
+        if (
+            block_size != MOBA_BLOCK_SIZE
+            or ids.shape != (1, q.size(0), MOBA_TOPK)
+            or counts.shape != (1, q.size(0))
+            or ids.dtype != torch.int32
+            or counts.dtype != torch.int32
+            or not ids.is_contiguous()
+            or not counts.is_contiguous()
+        ):
+            raise ValueError("expected moba_block_select outputs and block_size=4")
+    else:
+        _check_indices(q.device, block_ids)
+        if block_ids.dtype != torch.int32 or block_ids.shape != (q.size(0), MOBA_TOPK):
+            raise ValueError("block_ids must be int32 [T,512]")
     if (
         pages.ndim != 2
         or pages.size(1) > kv.size(0)
@@ -552,7 +597,8 @@ def _attention(
     if not pages.numel() or max_seqlen_q < 1:
         raise ValueError("nonempty queries require pages and a positive max_seqlen_q")
     impl = "auto"
-    ids, counts = attention.qsa_sort_count_groups(block_ids.contiguous(), impl=impl)
+    if not selected:
+        ids, counts = attention.qsa_sort_count_groups(block_ids.contiguous(), impl=impl)
     shape = [1, block_size]
     options = {
         "cu_seqlens_q": cu_seqlens_q.contiguous(),
@@ -612,7 +658,7 @@ def moba_block_sparse_attention(
     softmax_scale,
     impl="auto",
 ):
-    """Run causal TND attention over current-first [T,512] logical blocks, K=V."""
+    """Run shared-KV GBSA on the moba_block_select pair or raw [T,512] IDs."""
     return get_impl_by_name(_ATTN, impl)(
         q,
         k_buffer,

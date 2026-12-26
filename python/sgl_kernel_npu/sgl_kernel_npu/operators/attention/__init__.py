@@ -34,7 +34,7 @@ from .generic_block_sparse_attention import (
     generic_block_sparse_attention_metadata,
 )
 from .gqa_share_sparse_decode import gqa_share_sparse_decode
-from .kda import chunk_kda_fwd
+from .kda import chunk_kda_fwd, kda_asymmetric
 from .kv_quant_sparse_attn_sharedkv import kv_quant_sparse_attn_sharedkv
 from .kv_quant_sparse_attn_sharedkv_metadata import (
     kv_quant_sparse_attn_sharedkv_metadata_host,
@@ -64,6 +64,7 @@ from .moba import (
     build_moba_page_table,
     ensure_moba_route_cache,
     gather_moe_row_shards,
+    moba_block_select,
     moba_block_sparse_attention,
     moba_decode_page_table,
     moba_decode_route_ids,
@@ -132,6 +133,7 @@ __all__ = [
     "get_mixed_quant_sparse_flash_mla_metadata_size",
     "get_sparse_flash_mla_metadata_size",
     "gqa_share_sparse_decode",
+    "kda_asymmetric",
     "kv_quant_sparse_attn_sharedkv",
     "kv_quant_sparse_attn_sharedkv_metadata_host",
     "kv_quant_sparse_flash_attention",
@@ -145,6 +147,7 @@ __all__ = [
     "mla_preprocess",
     "mla_prolog_v3",
     "mlaprolog_v4",
+    "moba_block_select",
     "moba_block_sparse_attention",
     "moba_decode_page_table",
     "moba_decode_route_ids",

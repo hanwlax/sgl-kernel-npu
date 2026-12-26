@@ -88,17 +88,19 @@ A `.run` contains the selected repository-built native artifacts. AI Core and AI
 
 ## CCE operators for Ascend 950
 
-Full arch 3510 builds include the following groups. Each group is registered separately and can be selected with `--ops`. The public Python functions keep the same signatures and tensor layouts. The default dispatcher checks for each group independently. No runtime switch is needed.
+Full arch 3510 builds include these seven groups. Select each independently with `--ops`. See the [SGLang migration guide](../contrib/sglang_moba/README.md) for the fused APIs.
 
 | Build ID | Function |
 | --- | --- |
+| `cce_moba_block_select` | Paged lookup, scoring, selection and sorted GBSA groups with counts |
+| `cce_kda_asymmetric` | Native K=64, V=128 normalization, gates, recurrence and slot updates |
 | `cce_moba_routing` | Query layout and pooling, routing cache, table lookups, scores, TopK packing and decode boundaries |
 | `cce_kda_head_padding` | KDA head padding, normalization, state transfers and sequence boundaries |
 | `cce_row_transfer` | Indexed row gather/scatter and MoE shard padding |
 | `cce_qsa_sort_count_groups` | Sort 512 group IDs per query and count valid entries |
 | `cce_dequant_mxfp8_weight` | Decode E4M3FN weights with UE8M0 scales |
 
-For a partial build, include `moba_topk` for MoBA selection and `chunk_kda_fwd` for KDA prefill. GBSA still uses the CANN ops_transformer dependency. Explicit `impl="triton"` selections remain available where previously supported.
+The fused path uses `cce_moba_routing`, `cce_moba_block_select`, `cce_kda_asymmetric` and GBSA from CANN ops_transformer. The earlier selection and padded prefill paths additionally require `moba_topk` and `chunk_kda_fwd`.
 
 Build the full wheel with CANN 9.2.0 and restart consumers after installation.
 
@@ -106,6 +108,8 @@ Build the full wheel with CANN 9.2.0 and restart consumers after installation.
 python3 setup.py --make-clean --arch-version 3510 --ops all --artifact wheel -j 48
 python3 -m pip install --no-deps --force-reinstall output/sgl_kernel_npu-*.whl
 python3 -m pytest -q --enable-perf=false \
+  tests/python/operators/attention/test_moba_block_select.py \
+  tests/python/operators/attention/kda/test_kda_asymmetric.py \
   tests/python/operators/attention/test_cce_moba_routing.py \
   tests/python/operators/attention/test_moba.py \
   tests/python/operators/attention/kda/test_asymmetric_kda.py \

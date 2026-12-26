@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "moba_block_select.h"
+#include "../../common/sort_ids.h"
+
+namespace sgl::cce_ops::moba_block_select {
+struct Candidate {
+    float score;
+    int id;
+};
+struct Scratch {
+    float scores[Threads];
+    int ids[Threads];
+};
+
+DEVICE bool better(Candidate x, Candidate y)
+{
+    return x.score > y.score || (x.score == y.score && x.id < y.id);
+}
+
+DEVICE Candidate exchange(Candidate x, __ubuf__ Scratch *s, int dist, bool wantBest)
+{
+    int lane = threadIdx.x;
+    Candidate y;
+    if (dist >= Warp) {
+        __syncthreads();
+        s->scores[lane] = x.score;
+        s->ids[lane] = x.id;
+        __syncthreads();
+        y = {s->scores[lane ^ dist], s->ids[lane ^ dist]};
+    } else {
+        y = {__shfl_xor(x.score, dist), __shfl_xor(x.id, dist)};
+    }
+    return (wantBest ? better(y,x) : better(x,y)) ? y : x;
+}
+
+// Sort the incoming tile worst-first. Pairing it against a best-first
+// running list discards the lower half of the combined bitonic sequence.
+DEVICE Candidate sortTile(Candidate x, __ubuf__ Scratch *s)
+{
+    int lane = threadIdx.x;
+    for (int span = 2; span <= Threads; span *= 2) {
+        for (int dist = span / 2; dist; dist /= 2) {
+            bool wantBest = ((lane & span) != 0) != ((lane & dist) != 0);
+            x = exchange(x, s, dist, wantBest);
+        }
+    }
+    return x;
+}
+
+DEVICE Candidate combine(Candidate best, Candidate next, __ubuf__ Scratch *s)
+{
+    if (better(next,best)) best = next;
+    for (int dist = Threads/2; dist; dist /= 2)
+        best = exchange(best, s, dist, (threadIdx.x & dist) == 0);
+    return best;
+}
+
+DEVICE int request(const Params &a, int row)
+{
+    if (!a.offsets.ptr) return row;
+    int lo = 0, hi = a.requests;
+    while (lo + 1 < hi) {
+        int mid = (lo + hi) / 2;
+        if (indexAt(a.offsets, mid) <= row) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+
+// A warp owns a 256-D key. The same physical page table feeds GBSA and
+// selection; no expanded [T,context/4] route IDs or score matrix.
+using KeyPack = uint32_t __attribute__((ext_vector_type(4)));
+
+DEVICE int pageAt(const Params &a, int req, int logical)
+{
+    int page = data<int>(a.pages)[req*a.pageStride + logical/PageBlocks];
+    return page >= 0 && page < a.capacity/PageBlocks ? page : 0;
+}
+
+template<bool Packed>
+DEVICE float dot(const Params &a, int64_t key, const float *query)
+{
+    int lane = threadIdx.x % Warp;
+    float sum = 0;
+    if (Packed) {
+        KeyPack x = data<KeyPack>(a.keys)[key*Warp + lane];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            sum += query[2*j] * __builtin_bit_cast(float, x[j] << 16);
+            sum += query[2*j+1] * __builtin_bit_cast(float, x[j] & 0xffff0000u);
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sum += query[j] * readFloat(a.keys, key*256 + lane+j*Warp);
+    }
+    float score = __reduce_add(sum);
+    return score == score ? score : -__builtin_inff();
+}
+
+template<bool Packed>
+DEVICE Candidate scoreTile(const Params &a, int req, int base, int cur, const float *query,
+                           __ubuf__ Scratch *s)
+{
+    int lane = threadIdx.x % Warp, warp = threadIdx.x / Warp;
+    __syncthreads();
+    for (int i = warp; i < Threads && base+i < cur; i += Warps) {
+        int logical = base+i;
+        int page = pageAt(a, req, logical);
+        float score = dot<Packed>(a, int64_t(page)*PageBlocks + logical%PageBlocks, query);
+        if (!lane) s->scores[i] = score;
+    }
+    __syncthreads();
+    int id = base + threadIdx.x;
+    Candidate x = id < cur ? Candidate{s->scores[threadIdx.x], id} : Candidate{-__builtin_inff(), Pad};
+    return sortTile(x, s);
+}
+
+DEVICE int current(const Params &a, int row, int req)
+{
+    int64_t length = indexAt(a.lengths, req), pos = indexAt(a.pos, row);
+    return length > 0 && pos >= 0 && pos < length && pos/4 < a.width ? pos/4 : 0;
+}
+
+// For large batches, the whole row fits in UB. Find the exact 511th
+// score by its IEEE-754 ordering, then compact directly in logical order.
+// Striped storage lets adjacent threads read consecutive words for each item.
+template<int Items>
+struct Row {
+    uint32_t scores[2 * Threads];
+    int sums[Warps];
+    int prefix[Warps];
+};
+
+DEVICE uint32_t ordered(float x)
+{
+    if (x == 0) return 0x80000000u;  // +/- zero compare equal
+    uint32_t bits = __builtin_bit_cast(uint32_t, x);
+    return bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
+}
+
+DEVICE int exclusiveScan(int count)
+{
+    int before = 0;
+    #pragma unroll
+    for (int d = 1; d < Warp; d *= 2) {
+        int other = __shfl_xor(count, d);
+        if (threadIdx.x & d) before += other;
+        count += other;
+    }
+    return before;
+}
+
+template<int Items>
+ENTRY void compact(Params a, int bid, int blocks, __ubuf__ Row<Items> *s)
+{
+    int tid = threadIdx.x, lane = tid % Warp, warp = tid / Warp;
+    for (int64_t row = bid; row < a.rows; row += blocks) {
+        int req = request(a, row);
+        int cur = current(a, row, req);
+        auto ids = data<int>(a.ids) + row*Threads;
+        if (!tid) data<int>(a.counts)[row] = cur < Threads ? cur+1 : Threads;
+        if (cur < Threads) {
+            ids[tid] = tid <= cur ? tid : Pad;
+            continue;
+        }
+        float query[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            query[j] = data<float>(a.q)[row*256 + lane*8+j];
+        // Each warp visits 32 groups of eight aligned blocks. Load their
+        // physical bases once, one per lane, before streaming the keys.
+        static_assert(Threads == Warp*Warps && PageBlocks % Items == 0);
+        int logical = (warp + lane*Warps)*Items;
+        int base = logical < cur ? pageAt(a, req, logical)*PageBlocks + logical%PageBlocks : 0;
+        // Stage two columns at a time. Keep all shared storage below
+        // the SIMT launch packet and retain the scores in registers.
+        uint32_t values[Items];
+        #pragma unroll
+        for (int j = 0; j < Items; j += 2) {
+            for (int m = warp; m < Threads && m*Items+j < cur; m += Warps) {
+                int i = m*Items+j;
+                int key = __shfl(base, m/Warps) + j;
+                float a0 = dot<true>(a, key, query);
+                float a1 = i+1 < cur ? dot<true>(a, key+1, query) : 0;
+                if (!lane) {
+                    s->scores[m] = ordered(a0);
+                    s->scores[m + Threads] = ordered(a1);
+                }
+            }
+            __syncthreads();
+            values[j] = tid*Items+j < cur ? s->scores[tid] : 0;
+            values[j+1] = tid*Items+j+1 < cur ? s->scores[tid + Threads] : 0;
+            __syncthreads();
+        }
+
+        uint32_t cut = 0;
+        for (int bit = 31; bit >= 0; --bit) {
+            uint32_t trial = cut | (1u << bit);
+            int count = 0;
+            #pragma unroll
+            for (int j = 0; j < Items; ++j) count += values[j] >= trial;
+            int hits = __reduce_add(count);
+            if (!lane) s->sums[warp] = hits;
+            __syncthreads();
+            int total = __reduce_add(lane < Warps ? s->sums[lane] : 0);
+            if (total >= Threads-1) cut = trial;
+            __syncthreads();
+        }
+
+        // Pack the counts of strictly better and tied keys into two 16-bit
+        // fields. A single exclusive scan yields the prefix of both.
+        int count = 0;
+        #pragma unroll
+        for (int j = 0; j < Items; ++j)
+            count += (values[j] > cut) + ((values[j] == cut) << 16);
+        int hits = __reduce_add(count);
+        if (!lane) s->sums[warp] = hits;
+        __syncthreads();
+        int subtotal = lane < Warps ? s->sums[lane] : 0;
+        int total = __reduce_add(subtotal);
+        if (!warp) {
+            int prior = exclusiveScan(subtotal);
+            if (lane < Warps) s->prefix[lane] = prior;
+        }
+        __syncthreads();
+        int prior = s->prefix[warp] + exclusiveScan(count);
+        int keep = Threads - 1 - (total & 65535);
+        int equal = prior >> 16;
+        int dst = (prior & 65535) + (equal < keep ? equal : keep);
+        #pragma unroll
+        for (int j = 0; j < Items; ++j) {
+            if (values[j] > cut || (values[j] == cut && equal++ < keep))
+                ids[dst++] = tid*Items + j;
+        }
+        if (!tid) ids[Threads-1] = cur;
+        __syncthreads();
+    }
+}
+
+template<bool Merge, bool Packed = false>
+ENTRY void route(Params a, int bid, int blocks, __ubuf__ Scratch *s)
+{
+    int lane = threadIdx.x;
+    int parts = Merge ? 1 : a.parts;
+    for (int64_t task = bid; task < int64_t(a.rows)*parts; task += blocks) {
+        int row = task / parts, part = task % parts;
+        int req = request(a, row);
+        int cur = current(a, row, req);
+        int64_t out = int64_t(row)*Threads + lane;
+        if (cur < Threads) {
+            // Every causal block fits. This also covers padded graph rows.
+            if (part == 0 && (Merge || a.parts == 1)) {
+                data<int>(a.ids)[out] = lane <= cur ? lane : Pad;
+                if (!lane) data<int>(a.counts)[row] = cur+1;
+            }
+            continue;
+        }
+        Candidate best{-__builtin_inff(), Pad};
+        if (Merge) {
+            for (int i = 0; i < a.parts && i*Threads < cur; ++i) {
+                // Partial lists were stored best-first, so read in reverse.
+                int idx = (row*a.parts+i+1)*Threads-1-lane;
+                Candidate next{data<float>(a.partialScores)[idx], data<int>(a.partialIds)[idx]};
+                best = combine(best, next, s);
+            }
+        } else {
+            float query[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+                query[j] = data<float>(a.q)[int64_t(row)*256 + (Packed ? lane%Warp * 8 + j : lane%Warp + j*Warp)];
+            for (int base = part*Threads; base < cur; base += parts*Threads) {
+                auto next = scoreTile<Packed>(a, req, base, cur, query, s);
+                best = combine(best, next, s);
+            }
+            if (parts > 1) {
+                data<float>(a.partialScores)[task*Threads+lane] = best.score;
+                data<int>(a.partialIds)[task*Threads+lane] = best.id;
+                continue;
+            }
+        }
+        // Reserve exactly one entry for the current (possibly partial) block.
+        int id = lane == Threads-1 ? cur : best.id;
+        data<int>(a.ids)[out] = sortIds(id, s->ids);
+        if (!lane) data<int>(a.counts)[row] = Threads;
+    }
+}
+
+extern "C" __global__ [aicore] __vector__ void cce_moba_block_select(Params a)
+{
+    auto s = reinterpret_cast<__ubuf__ Scratch *>(0);
+    bool packed = a.keys.type == BF16 && !(a.keys.ptr & 15);
+    if (packed && a.parts == 1 && a.rows >= 32 && a.width > 1024 && a.width <= 4096)
+        cce::async_invoke<compact<8>>(dim3(Threads), a, (int)get_block_idx(), (int)get_block_num(),
+            reinterpret_cast<__ubuf__ Row<8> *>(0));
+    else if (packed)
+        cce::async_invoke<route<false,true>>(dim3(Threads), a, (int)get_block_idx(), (int)get_block_num(), s);
+    else
+        cce::async_invoke<route<false>>(dim3(Threads), a, (int)get_block_idx(), (int)get_block_num(), s);
+}
+extern "C" __global__ [aicore] __vector__ void cce_moba_block_merge(Params a)
+{
+    auto s = reinterpret_cast<__ubuf__ Scratch *>(0);
+    cce::async_invoke<route<true>>(dim3(Threads), a, (int)get_block_idx(), (int)get_block_num(), s);
+}
+SGL_CCE_LAUNCHER(launch, cce_moba_block_select, Params)
+SGL_CCE_LAUNCHER(merge, cce_moba_block_merge, Params)
+}  // namespace sgl::cce_ops::moba_block_select
