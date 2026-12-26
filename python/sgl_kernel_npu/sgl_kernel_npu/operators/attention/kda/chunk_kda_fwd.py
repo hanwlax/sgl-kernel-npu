@@ -3,6 +3,12 @@ from typing import Optional
 import torch
 
 from ...utils.registry import get_impl_by_name, register_impl, register_operator
+from .kda_head_padding import (
+    kda_k_padding_target,
+    pad_kda_state,
+    pad_last_dim,
+    slice_kda_state,
+)
 
 _torch_native_fn = None
 
@@ -38,7 +44,39 @@ def _ascendc_impl(
     output_h: bool = False,
     total_chunks: Optional[int] = None,
 ):
-    return torch.ops.npu.chunk_kda_fwd(
+    # Preserve the public shape contract, including optional diagnostics.
+    # Padding must not hide malformed K dimensions from the native checks.
+    kd = q.size(-1)
+    target = kda_k_padding_target(kd, v.size(-1))
+    if target is not None:
+        if kd <= 0 or kd % 16:
+            raise RuntimeError("chunk_kda_fwd: K/V must be multiples of 16")
+        if k.shape != q.shape or g.size(-1) != kd:
+            raise RuntimeError("chunk_kda_fwd: q, k and g must agree on K")
+        q, k, g = (pad_last_dim(x, target) for x in (q, k, g))
+        heads = v.size(-2 if layout in ("BSND", "TND") else -3)
+        if initial_state is None:
+            # On Ascend 950 the implicit-zero path loses parts of the final
+            # state for short sequences with 64 heads. Give the padded path
+            # an explicit zero seed, also for packed batches.
+            sequences = q.size(0) if layout in ("BSND", "BNSD") else 1
+            if cu_seqlens is not None:
+                sequences = max(0, cu_seqlens.numel() - 1)
+            initial_state = q.new_zeros(
+                (sequences, heads, target, target), dtype=torch.float32
+            )
+        else:
+            if initial_state.size(-1 if state_v_first else -2) != kd:
+                raise RuntimeError(
+                    "chunk_kda_fwd: initial_state has the wrong K dimension"
+                )
+            initial_state = pad_kda_state(
+                initial_state, target, state_v_first=state_v_first
+            )
+        if dt_bias is not None:
+            dt_bias = pad_last_dim(dt_bias.reshape(heads, kd), target).flatten()
+
+    outputs = torch.ops.npu.chunk_kda_fwd(
         q=q,
         k=k,
         v=v,
@@ -64,8 +102,20 @@ def _ascendc_impl(
         output_kg=output_kg,
         output_v_new=output_v_new,
         output_h=output_h,
-        total_chunks=total_chunks,
+        # The legacy FLA binding predates this optional argument.
+        **({"total_chunks": total_chunks} if total_chunks is not None else {}),
     )
+
+    if target is None:
+        return outputs
+    result = list(outputs)
+    for i in (1, 10):  # final and entering chunk states
+        if result[i] is not None:
+            result[i] = slice_kda_state(result[i], kd, state_v_first=state_v_first)
+    for i in (2, 5, 7, 8):  # gk, w, qg, kg
+        if result[i] is not None:
+            result[i] = slice_kda_state(result[i], kd, state_v_first=True)
+    return tuple(result)
 
 
 @register_impl("attention.kda.chunk_kda_fwd", "torch_native")
@@ -167,6 +217,9 @@ def chunk_kda_fwd(
     impl="auto",
 ):
     """Run fused per-channel KDA prefill; auto selects AscendC.
+
+    For K < V = 128, AscendC pads K internally and restores all output
+    widths. Pass the original K**-0.5 as scale for normalized attention.
 
     Args:
         q: (B, S, H, K) bfloat16 (layout-dependent, see ``layout``).

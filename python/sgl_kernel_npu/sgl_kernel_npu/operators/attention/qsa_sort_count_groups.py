@@ -1,3 +1,4 @@
+from ...implementation.cce import LEXUS25_ENABLED
 from ..utils.registry import get_impl_by_name, register_impl, register_operator
 
 OP = "attention.qsa_sort_count_groups"
@@ -6,7 +7,6 @@ _triton_fn = None
 _torch_native_fn = None
 
 
-@register_impl(OP, "auto")
 @register_impl(OP, "triton")
 def _triton_impl(indices):
     global _triton_fn
@@ -17,6 +17,15 @@ def _triton_impl(indices):
 
         _triton_fn = qsa_sort_count_groups
     return _triton_fn(indices)
+
+
+if LEXUS25_ENABLED:
+    from ...implementation.cce.lexus25 import qsa_sort_count_groups as _cce_impl
+
+    register_impl(OP, "auto")(_cce_impl)
+    register_impl(OP, "cce")(_cce_impl)
+else:
+    register_impl(OP, "auto")(_triton_impl)
 
 
 @register_impl(OP, "torch_native")
@@ -37,7 +46,7 @@ def qsa_sort_count_groups(indices, *, impl="auto"):
 
     indices (Tensor): Contiguous int32 [T,512] block IDs. Negative IDs mark
         padding. For GBSA, supply distinct valid IDs below 16777215.
-    impl (str): "auto" (default) selects "triton". "torch_native" runs the reference.
+    impl (str): "auto" selects CCE in Lexus25 CCE wheels and Triton otherwise. "torch_native" runs the reference.
 
     Returns int32 [1,T,512] IDs padded with 16777215 and int32 [1,T] counts.
     Duplicate IDs count separately.

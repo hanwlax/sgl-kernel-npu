@@ -86,6 +86,22 @@ wheel 文件名的构建标签包括架构、`all` 或 `custom`、实际原生�
 
 `.run` 包含选中的仓内原生产物。AI Core 和 AICPU 交付 CANN 资源。HOST 和 CCE 交付各自的静态库，构建 wheel 时再将它们和 Torch adapter 链接成 `libsgl_kernel_npu.so`。手动安装不含 AI Core 的包（含纯 HOST、纯 CCE）时，要给安装器加上 `--force`，因为这类包没有 AI Core 的 Tiling 库。[原生构建程序](../python/sgl_kernel_npu/build_tools/cann.py)也按此条件传参，随后按实际选择校验已安装文件。只包含 CANN 算子时，构建 `.run` 无需 Torch。若选入 HOST 实现，构建 `.run` 也需要 PyTorch、`torch_npu` 和 Python 开发头文件。
 
+## Lexus25 CCE 版本（Ascend 950）
+
+在 `dev-1222-cce` 分支上，arch 3510 的全量构建默认包含 `cce_lexus25`。以下示例使用 CANN 9.2.0。包名、导入路径、函数签名和张量布局保持不变。更换 wheel 后重启使用该包的进程，运行时无需新增环境变量。
+
+```bash
+python3 setup.py --make-clean --arch-version 3510 --ops all --artifact wheel -j 48
+python3 -m pip install --no-deps --force-reinstall output/sgl_kernel_npu-*.whl
+python3 -c 'from sgl_kernel_npu.implementation.cce import LEXUS25_ENABLED; assert LEXUS25_ENABLED'
+python3 -m pytest -q tests/python/operators/attention/test_lexus25_cce.py \
+  tests/python/operators/attention/test_moba.py \
+  tests/python/operators/attention/kda/test_asymmetric_kda.py \
+  tests/python/operators/quant/test_dequant_mxfp8_weight.py
+```
+
+默认路径使用 CCE 处理 MoBA 查询重排和池化、路由缓存、表映射、打分和索引打包、GBSA 排序计数、行搬运、KDA 预填充的归一化、补齐和状态读写，以及 MXFP8 反量化。TopK 和 GBSA 继续调用 CANN，KDA 主计算继续调用 AscendC。原先支持 `impl="triton"` 的接口仍可显式选择 Triton。如需构建原版，编译时设置 `SGL_LEXUS25_CCE=0`。切换版本时使用 `--make-clean`。
+
 ## AICPU
 
 选择 AICPU 算子时，CANN 开发工具包需要包含 HCC 交叉编译器、AICPU 开发头文件和静态库。下面使用 CANN 9.2.0 构建并安装包含 `add_example` 的 arch 2201 wheel。
