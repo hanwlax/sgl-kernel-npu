@@ -11,7 +11,8 @@ from functools import partial
 
 import torch
 
-from ...implementation.cce import HAS_MOBA_ROUTING, HAS_ROW_TRANSFER
+from ...implementation.cce import HAS_MOBA_ROUTING
+from ...implementation.cce.data_move.row_transfer import shard
 from ..utils.generation import Generation
 from ..utils.registry import get_impl_by_name, register_impl, register_operator
 
@@ -119,11 +120,6 @@ def gather_moe_row_shards(shard_out, num_tokens, rank, group):
         return shard_out[:num_tokens]
     start = rank * chunk
     valid = min(chunk, max(0, num_tokens - start))
-    if HAS_ROW_TRANSFER:
-        from ...implementation.cce.data_move.row_transfer import shard
-    else:
-        from ...implementation.triton.attention.moba import shard
-
     full = shard(shard_out, start, valid, size)
     return group.all_reduce(full)[:num_tokens]
 
@@ -210,11 +206,10 @@ def moba_request_slices(seq_lens, req_rows, *, num_real):
     return result
 
 
-def _kernels(use_cce=HAS_MOBA_ROUTING):
-    if use_cce:
-        from ...implementation.cce.attention import moba
-    else:
-        from ...implementation.triton.attention import moba
+def _kernels():
+    if not HAS_MOBA_ROUTING:
+        raise RuntimeError("Rebuild the wheel with cce_moba_routing")
+    from ...implementation.cce.attention import moba
 
     return moba
 
@@ -253,7 +248,6 @@ def _refresh(
     block_size=MOBA_BLOCK_SIZE,
     num_tokens=None,
     graph,
-    use_cce=HAS_MOBA_ROUTING,
 ):
     if route_cache is None or (num_tokens is not None and num_tokens <= 0):
         return
@@ -267,14 +261,14 @@ def _refresh(
         if keys.size(0) < block_size or route_cache.size(0) <= blocks:
             return
         lengths = None if seq_lens is None else seq_lens[:n]
-        _kernels(use_cce).route_mean(
+        _kernels().route_mean(
             keys, route_cache, slots, block_size, pos, lengths, graph=True
         )
         return
-    _kernels(use_cce).validate(pos, slots, keys.size(0), block_size)
+    _kernels().validate(pos, slots, keys.size(0), block_size)
     if route_cache.size(0) < blocks:
         raise ValueError("route_cache does not cover the physical KV pool")
-    _kernels(use_cce).route_mean(keys, route_cache, slots, block_size, pos)
+    _kernels().route_mean(keys, route_cache, slots, block_size, pos)
 
 
 def _rebuild(
@@ -283,7 +277,6 @@ def _rebuild(
     route_ids,
     *,
     block_size=MOBA_BLOCK_SIZE,
-    use_cce=HAS_MOBA_ROUTING,
 ):
     keys = _route_storage(k_buffer, route_cache, block_size)
     _check_indices(keys.device, route_ids)
@@ -294,7 +287,7 @@ def _rebuild(
     if not route_ids.numel():
         return
     for ids in route_ids.split(_ROUTE_CHUNK_BLOCKS):
-        _kernels(use_cce).route_mean(keys, route_cache, ids, block_size)
+        _kernels().route_mean(keys, route_cache, ids, block_size)
 
 
 _UPDATE = "attention.update_moba_route_cache"
@@ -433,7 +426,6 @@ def _select_decode(
     block_size=MOBA_BLOCK_SIZE,
     topk=MOBA_TOPK,
     max_blocks=None,
-    use_cce=HAS_MOBA_ROUTING,
 ):
     out = _selection(q_pooled, positions, route_ids, route_cache, block_size, topk)
     _check_indices(route_cache.device, seq_lens)
@@ -446,7 +438,7 @@ def _select_decode(
     width = route_ids.size(1) if max_blocks is None else max_blocks
     if width < 0 or width > route_ids.size(1):
         raise ValueError("max_blocks must fit in the decode route table")
-    return _kernels(use_cce).select(
+    return _kernels().select(
         q_pooled,
         positions,
         seq_lens,
@@ -491,10 +483,8 @@ for _name, _fn in (
     (_REBUILD, _rebuild),
     (_GRAPH_SELECT, _select_decode),
 ):
-    register_impl(_name, "auto")(_fn)
-    register_impl(_name, "triton")(partial(_fn, use_cce=False))
-    if HAS_MOBA_ROUTING:
-        register_impl(_name, "cce")(_fn)
+    register_impl(_name, "auto", supported_generations=[Generation.ARCH35])(_fn)
+    register_impl(_name, "cce", supported_generations=[Generation.ARCH35])(_fn)
 
 
 _BLOCK_SELECT = "attention.moba_block_select"

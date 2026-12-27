@@ -100,7 +100,9 @@ Full arch 3510 builds include these seven groups. Select each independently with
 | `cce_qsa_sort_count_groups` | Sort 512 group IDs per query and count valid entries |
 | `cce_dequant_mxfp8_weight` | Decode E4M3FN weights with UE8M0 scales |
 
-The fused path uses `cce_moba_routing`, `cce_moba_block_select`, `cce_kda_asymmetric` and GBSA from CANN ops_transformer. The earlier selection and padded prefill paths additionally require `moba_topk` and `chunk_kda_fwd`.
+The fused path uses `cce_moba_routing`, `cce_moba_block_select`, `cce_kda_asymmetric` and GBSA from CANN ops_transformer. The earlier selection path also requires `moba_topk`. Padded `kda_extend` requires both `cce_kda_head_padding` and `chunk_kda_fwd`.
+
+MoBA routing, KDA head padding, row transfers and MXFP8 dequantization use CCE exclusively. Calls to a missing operator in a custom build raise an error. The existing `qsa_sort_count_groups` still supports explicit Triton selection and keeps its upstream default when built without its CCE operator.
 
 Build the full wheel with CANN 9.2.0 and restart consumers after installation.
 

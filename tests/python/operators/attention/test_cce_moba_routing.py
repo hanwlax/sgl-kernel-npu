@@ -7,7 +7,7 @@ from sgl_kernel_npu.implementation.cce import HAS_MOBA_ROUTING
 from sgl_kernel_npu.implementation.cce.attention import moba as cce_moba
 from sgl_kernel_npu.implementation.triton.attention.moba import decode_boundaries
 from sgl_kernel_npu.operators.attention import moba
-from sgl_kernel_npu.operators.utils.registry import get_impl
+from sgl_kernel_npu.operators.utils.registry import get_impl, list_impls
 
 pytestmark = pytest.mark.skipif(
     not HAS_MOBA_ROUTING, reason="requires cce_moba_routing"
@@ -29,10 +29,17 @@ def test_cce_dispatch():
         moba.rebuild_moba_route_keys,
     ):
         assert get_impl(op, "auto") is get_impl(op, "cce")
-        assert get_impl(op, "triton") is not get_impl(op, "cce")
+        assert list_impls(op) == ["auto", "cce"]
+
+
+def test_missing_routing(monkeypatch):
+    monkeypatch.setattr(moba, "HAS_MOBA_ROUTING", False)
+    with pytest.raises(RuntimeError, match="cce_moba_routing"):
+        moba.pool_moba_query(torch.ones(1, 2, 256), 2)
 
 
 def test_decode_boundaries():
+    assert decode_boundaries is cce_moba.decode_boundaries
     ids = torch.tensor([2, -1, 0, 8], dtype=torch.int32).npu()
     assert decode_boundaries(ids).tolist() == [0, 1, 2, 3, 4]
     assert decode_boundaries(ids[:0]).tolist() == [0]

@@ -2,7 +2,12 @@
 
 import pytest
 import torch
+from sgl_kernel_npu.implementation.cce import HAS_MOBA_ROUTING, HAS_ROW_TRANSFER
 from sgl_kernel_npu.operators.attention import moba as m
+
+pytestmark = pytest.mark.skipif(
+    not HAS_MOBA_ROUTING, reason="requires cce_moba_routing"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -43,6 +48,7 @@ def test_layout_and_tables():
     assert m.moba_request_slices([1], [1], num_real=0) == []
 
 
+@pytest.mark.skipif(not HAS_ROW_TRANSFER, reason="requires cce_row_transfer")
 def test_shards_and_pooling():
     class Group:
         world_size = 2
@@ -59,7 +65,7 @@ def test_shards_and_pooling():
 
 
 @pytest.mark.parametrize("scratch", [1, 5])
-@pytest.mark.parametrize("device,impl", [("npu", "auto"), ("npu", "triton")])
+@pytest.mark.parametrize("device,impl", [("npu", "auto"), ("npu", "cce")])
 def test_route_update(scratch, device, impl):
     keys = (
         torch.arange(13 * 256, dtype=torch.float32)
@@ -96,7 +102,7 @@ def test_route_update(scratch, device, impl):
 
 
 @pytest.mark.parametrize("width", [0, 9, 65537])
-@pytest.mark.parametrize("device,impl", [("npu", "auto"), ("npu", "triton")])
+@pytest.mark.parametrize("device,impl", [("npu", "auto"), ("npu", "cce")])
 def test_selection(width, device, impl):
     keys = (
         torch.arange(width + 1, dtype=torch.float32, device=device)[:, None]

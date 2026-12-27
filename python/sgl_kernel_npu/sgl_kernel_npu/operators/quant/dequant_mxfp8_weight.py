@@ -3,25 +3,19 @@
 import torch
 
 from ...implementation.cce import HAS_DEQUANT_MXFP8_WEIGHT
+from ...implementation.cce.quant.dequant_mxfp8_weight import dequant
+from ..utils.generation import Generation
 from ..utils.registry import get_impl_by_name, register_impl, register_operator
 
 _OP = "quant.dequant_mxfp8_weight"
 
 
-@register_impl(_OP, "triton")
+@register_impl(_OP, "auto", supported_generations=[Generation.ARCH35])
+@register_impl(_OP, "cce", supported_generations=[Generation.ARCH35])
 def _decode(weight, weight_scale, out_dtype):
-    from ...implementation.triton.quant.dequant_mxfp8_weight import dequant
-
+    if not HAS_DEQUANT_MXFP8_WEIGHT:
+        raise RuntimeError("Rebuild the wheel with cce_dequant_mxfp8_weight")
     return dequant(weight, weight_scale, out_dtype)
-
-
-if HAS_DEQUANT_MXFP8_WEIGHT:
-    from ...implementation.cce.quant.dequant_mxfp8_weight import dequant as _cce_impl
-
-    register_impl(_OP, "auto")(_cce_impl)
-    register_impl(_OP, "cce")(_cce_impl)
-else:
-    register_impl(_OP, "auto")(_decode)
 
 
 @register_operator(_OP)

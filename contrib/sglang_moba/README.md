@@ -14,6 +14,8 @@
 
 保留投影重排、卷积和输出门、KV 单写、路由缓存刷新、PD 接收端重建、TP 通信、GBSA、KDA decode 和 target verify。保留已有 dense/sparse 选路及图准入规则。对称 KDA 和其他模型继续走各自后端。新入口无需新增环境变量。
 
+MoBA 路由、KDA 头补齐、行搬运和 MXFP8 反量化使用 CCE，请沿用默认参数。已有适配层从 `implementation.triton.attention.moba` 导入的 `mapped_rows` 和 `decode_boundaries` 直接调用 CCE，无需改导入路径。主线 KDA gate、verify 和 QSA 的 Triton 实现继续保留。
+
 按[构建说明](../../docs/build_zh.md#ascend-950-cce-算子)安装全量 wheel 并重启 worker。在 NPU 后端初始化时执行以下检查，避免加载旧 wheel。
 
 ```python

@@ -112,8 +112,8 @@ def kda_extend(
 ):
     """Normalize packed BSND q/k, run prefill, and update valid [slot,H,V,K] states.
 
-    g and beta must already be activated. auto uses Triton normalization and
-    scatter around AscendC prefill. Valid destinations must be distinct.
+    g and beta must already be activated. auto uses CCE normalization and
+    state transfers around AscendC prefill. Valid destinations must be distinct.
     Returns output or (output, entering chunk states) when requested.
     """
     return get_impl_by_name(_OP, impl)(

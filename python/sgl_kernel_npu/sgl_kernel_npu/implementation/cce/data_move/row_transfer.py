@@ -3,12 +3,21 @@
 
 import torch
 
+from .. import HAS_ROW_TRANSFER
+
+
+def _require_row_transfer():
+    if not HAS_ROW_TRANSFER:
+        raise RuntimeError("Rebuild the wheel with cce_row_transfer")
+
 
 def shard(x, start, valid, size):
+    _require_row_transfer()
     return torch.ops.npu.cce_pad_moe_row_shard(x.contiguous(), start, valid, size)
 
 
 def mapped_rows(x, ids, dst, pointer, scalar, write):
+    _require_row_transfer()
     torch.ops.npu.cce_mapped_rows(
         x.contiguous(),
         ids.contiguous(),

@@ -100,7 +100,9 @@ arch 3510 的全量构建默认包含下列七组算子，每组可以用 `--ops
 | `cce_qsa_sort_count_groups` | 对每个查询的 512 个块 ID 排序并统计有效数量 |
 | `cce_dequant_mxfp8_weight` | 使用 UE8M0 缩放因子反量化 E4M3FN 权重 |
 
-融合路径使用 `cce_moba_routing`、`cce_moba_block_select`、`cce_kda_asymmetric` 和 CANN ops_transformer 的 GBSA。原有选块和补齐路径另需 `moba_topk` 和 `chunk_kda_fwd`。
+融合路径使用 `cce_moba_routing`、`cce_moba_block_select`、`cce_kda_asymmetric` 和 CANN ops_transformer 的 GBSA。原有选块路径另需 `moba_topk`，补齐版 `kda_extend` 需要 `cce_kda_head_padding` 和 `chunk_kda_fwd`。
+
+MoBA 路由、KDA 头补齐、行搬运和 MXFP8 反量化仅使用 CCE。按需构建时，缺少对应算子会在调用时报错。主线已有的 `qsa_sort_count_groups` 仍支持显式选择 Triton，未构建其 CCE 版本时沿用主线默认实现。
 
 以下命令使用 CANN 9.2.0 构建全量 wheel。替换 wheel 后需重启使用该包的进程。
 

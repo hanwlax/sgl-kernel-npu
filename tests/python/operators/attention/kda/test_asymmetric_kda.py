@@ -2,7 +2,12 @@
 
 import pytest
 import torch
+from sgl_kernel_npu.implementation.cce import HAS_KDA_HEAD_PADDING
 from sgl_kernel_npu.operators.attention import kda
+
+requires_padding = pytest.mark.skipif(
+    not HAS_KDA_HEAD_PADDING, reason="requires cce_kda_head_padding"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -13,6 +18,7 @@ def cpu_reference_device():
         yield
 
 
+@requires_padding
 def test_padding():
     for dims, expected in [
         ((64, 128), 128),
@@ -34,6 +40,14 @@ def test_padding():
         kda.pad_last_dim(x, 1)
 
 
+def test_missing_padding(monkeypatch):
+    from sgl_kernel_npu.operators.attention.kda import kda_head_padding
+
+    monkeypatch.setattr(kda_head_padding, "HAS_KDA_HEAD_PADDING", False)
+    with pytest.raises(RuntimeError, match="cce_kda_head_padding"):
+        kda.pad_last_dim(torch.ones(1, 64), 128)
+
+
 def _data(t, h=4):
     torch.manual_seed(25)
     q, k = torch.randn(2, 1, t, h, 64, dtype=torch.bfloat16)
@@ -42,6 +56,7 @@ def _data(t, h=4):
 
 
 @pytest.mark.parametrize("dtype,slot", [(torch.float32, 2), (torch.bfloat16, 0)])
+@requires_padding
 def test_extend(dtype, slot):
     args = _data(74)
     pool = (torch.randn(4, 4, 128, 64) * 0.02).to(dtype)
@@ -90,6 +105,7 @@ def test_extend(dtype, slot):
 
 
 @pytest.mark.parametrize("first", [False, True])
+@requires_padding
 def test_chunk_all_outputs(first):
     q, k, v, g, beta = _data(19)
     args = (q / 8, k / 8, v, g, beta)
@@ -161,6 +177,7 @@ def test_gate_and_verify():
 
 
 @pytest.mark.parametrize("raw", [True, False])
+@requires_padding
 def test_zero_initial_state_64_heads(raw):
     q, k, v, g, beta = _data(9, 64)
     args = (q / 8, k / 8, v, g, beta)
@@ -188,6 +205,7 @@ def test_zero_initial_state_64_heads(raw):
     assert out[10] is None
 
 
+@requires_padding
 def test_fla_and_public_prefill():
     from sgl_kernel_npu.fla.chunk_kda_fwd import chunk_kda_fwd as legacy
 
@@ -202,6 +220,7 @@ def test_fla_and_public_prefill():
         torch.testing.assert_close(result[i].cpu(), original[i].cpu())
 
 
+@requires_padding
 def test_grouped_extend():
     q, k, v, g, beta = _data(19)
     q, k = q[:, :, :2], k[:, :, :2]
@@ -232,10 +251,7 @@ def test_grouped_extend():
     torch.testing.assert_close(states[1:].cpu(), ref[1], atol=0.012, rtol=0.02)
 
 
-@pytest.mark.skipif(
-    not hasattr(torch.ops.npu, "cce_kda_transfer_state"),
-    reason="requires cce_kda_head_padding",
-)
+@requires_padding
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_strided_state_slots(dtype):
     from sgl_kernel_npu.implementation.cce.attention.kda import head_padding

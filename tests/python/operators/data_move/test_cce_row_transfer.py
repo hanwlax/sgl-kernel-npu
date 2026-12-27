@@ -4,7 +4,8 @@
 import pytest
 import torch
 from sgl_kernel_npu.implementation.cce import HAS_ROW_TRANSFER
-from sgl_kernel_npu.implementation.cce.data_move.row_transfer import shard
+from sgl_kernel_npu.implementation.cce.attention import moba as cce_moba
+from sgl_kernel_npu.implementation.cce.data_move import row_transfer
 from sgl_kernel_npu.implementation.triton.attention.moba import mapped_rows
 
 pytestmark = pytest.mark.skipif(
@@ -19,6 +20,7 @@ def cpu_factory():
 
 
 def test_mapped_rows_and_scale():
+    assert mapped_rows is cce_moba.mapped_rows
     x = torch.arange(4 * 259).float().reshape(4, 1, 259)
     ids = torch.tensor([2, -1, 0, 8], dtype=torch.int32).npu()
     for scale in (2.0, torch.tensor([2.0]).npu()):
@@ -33,8 +35,14 @@ def test_mapped_rows_and_scale():
         torch.testing.assert_close(read.cpu(), expect)
 
 
+def test_missing_row_transfer(monkeypatch):
+    monkeypatch.setattr(row_transfer, "HAS_ROW_TRANSFER", False)
+    with pytest.raises(RuntimeError, match="cce_row_transfer"):
+        mapped_rows(torch.ones(2, 4), torch.tensor([0]))
+
+
 def test_partial_moe_shard():
     x = torch.arange(6).reshape(3, 2)
     expected = torch.zeros(9, 2, dtype=x.dtype)
     expected[3:5] = x[:2]
-    torch.testing.assert_close(shard(x.npu(), 3, 2, 3).cpu(), expected)
+    torch.testing.assert_close(row_transfer.shard(x.npu(), 3, 2, 3).cpu(), expected)

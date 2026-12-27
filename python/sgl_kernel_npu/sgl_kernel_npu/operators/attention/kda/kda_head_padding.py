@@ -8,10 +8,9 @@ from ....implementation.cce import HAS_KDA_HEAD_PADDING
 
 
 def _padding_kernels():
-    if HAS_KDA_HEAD_PADDING:
-        from ....implementation.cce.attention.kda import head_padding
-    else:
-        from ....implementation.triton.attention.kda import head_padding
+    if not HAS_KDA_HEAD_PADDING:
+        raise RuntimeError("Rebuild the wheel with cce_kda_head_padding")
+    from ....implementation.cce.attention.kda import head_padding
 
     return head_padding
 
